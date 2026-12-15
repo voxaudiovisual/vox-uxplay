@@ -3,7 +3,8 @@
 This fork (`voxaudiovisual/vox-uxplay`, public, GPLv3) builds `uxplay.exe` for Vox Cast, the
 casting app on Vox Satellite boxes. Vox Cast is a separate program. It starts `uxplay.exe` as a
 child process and reads its console output. Upstream is [FDH2/UxPlay](https://github.com/FDH2/UxPlay).
-We carry no source changes; this fork adds only the build files listed below.
+This fork adds the build files listed below and one source change, in UxPlay's own mDNS responder
+(see "Source changes").
 
 | File | Purpose |
 |---|---|
@@ -13,6 +14,7 @@ We carry no source changes; this fork adds only the build files listed below.
 | `vox/source-zip.sh` | Builds the corresponding source zip for that folder. |
 | `vox/msys2-lib.sh` | Shared helpers: package base and version, and source archive download and license extraction. |
 | `vox/dnssd.def` | Import definitions for Apple Bonjour's `dnssd.dll` (Bonjour builds only). |
+| `vox/mdns-check.py` | Asks a running uxplay for its services the way iOS does and checks the answers (internal builds). |
 | `VOX-BUILD.md` | This file. |
 
 ## Builds
@@ -22,7 +24,7 @@ A pull request that touches these files builds two variants:
 | Name | Source | Service discovery | Box needs |
 |---|---|---|---|
 | `v1.73.7-bonjour` | tag `v1.73.7`, the latest upstream release | Apple Bonjour (`dns_sd`) | The Apple Bonjour service (`dnssd.dll`) |
-| `1.74-dev-mdnsd` | upstream `master` at a pinned commit (UxPlay 1.74, not yet released) | UxPlay's own mDNS responder (`lib/mdnsd`) | Nothing extra |
+| `vox-mdnsd` | the pull request's head: upstream `master` at a pinned commit (UxPlay 1.74, not yet released) plus the Vox `lib/mdnsd` changes | UxPlay's own mDNS responder (`lib/mdnsd`) | Nothing extra |
 
 To build any other tag, branch or commit, run the workflow by hand (Actions, `vox-windows`,
 Run workflow) and pick `bonjour` or `internal`. `internal` needs UxPlay 1.74 or later.
@@ -98,6 +100,18 @@ packages CI uses.
     never appears, or on `gst_parse_launch failed`, `no element` or any `*** ERROR:` line.
   - A Bonjour build can't load `uxplay.exe` on the runner, which has no `dnssd.dll`. For that
     build, only `gst-inspect` checks the plugins.
+- **lib/mdnsd unit tests (internal builds).** `lib/mdnsd/test/mdnsd_test.c` checks the on-link rule
+  for unicast replies (including a legacy query through the real handler over loopback), the
+  adapter rules and `UXPLAY_MDNS_IF`.
+- **Service discovery (internal builds).** With uxplay running, `vox/mdns-check.py` asks for it on
+  the runner's own adapter and fails the build unless:
+  - a multicast browse from port 5353 gets a multicast answer: the PTR, with SRV, TXT and the A
+    record in the additional section, and the SRV target is the runner's own host name;
+  - a legacy query (from another port) gets a unicast answer with the same ID, the question
+    echoed, TTLs of 10 or less and no cache-flush bit;
+  - a browse that lists the PTR as a known answer gets no PTR back;
+  - an AAAA question for the host gets an AAAA record or an NSEC.
+  The log is `ci-mdns-check.txt` in the zip.
 
 ## What the zip holds
 
@@ -115,6 +129,7 @@ vox-uxplay-<name>-win-x64/
   PLUGINS.txt                 the plugin list with the elements used from each
   ci-startup-d3d11.txt        uxplay's console output from the 8 s path D start in CI (1.74 builds only)
   ci-startup-vrtp.txt         the same for the path C (-vrtp) start
+  ci-mdns-check.txt           vox/mdns-check.py's answers and uxplay's output (internal builds only)
 ```
 
 GStreamer finds its plugins and scanner relative to `bin/libgstreamer-1.0-0.dll`, so keep the
@@ -156,6 +171,44 @@ this table if Vox Cast ever uses them.
 
 `libgstlibav` pulls in FFmpeg's DLLs and their codec libraries. They are most of the zip's size.
 AirPlay audio (AAC-ELD and ALAC) has no other decoder in this set, so they stay.
+
+## Source changes
+
+**2026-12-15, `lib/mdnsd` (UxPlay's own mDNS responder).** On SAT-0003 an iPhone on the same
+subnet never listed the receiver, while a Mac did. Queries sent to the live box showed why: it
+answered a legacy query (from a port other than 5353) by unicast, but its multicast answers never
+reached the network, and a unicast query to the box got nothing. Windows' own mDNS service on
+the same box answered by multicast as normal. A Mac starts a browse with a QU question, so a
+unicast answer is enough. An iPhone keeps its AirPlay browse running and then asks with QM questions, which
+need the multicast answer. The responder also advertised `UxPlay.local` (it called
+`gethostname()` before `WSAStartup`), a name every such receiver shares, and had no IPv6 on
+Windows. The changed responder:
+
+- joins the mDNS groups (IPv4 and IPv6) on every usable interface and sends multicast out of each
+  one explicitly, with its own A or AAAA record;
+- learns the interface a query came in on (`IP_PKTINFO`, `WSARecvMsg` on Windows);
+- answers QU questions by unicast (and by multicast when it has not multicast the records for a
+  quarter of their TTL), answers queries sent straight to it by unicast, and answers legacy
+  queries per RFC 6762 section 6.7 (same ID, question echoed, TTL 10 or less, no cache-flush bit);
+- adds SRV, TXT and the address record as additional records to a PTR answer, NSEC for records it
+  lacks, honours known answers, and multicasts each record at most once a second;
+- announces three times at start, again when the interfaces change (checked every 30 s), and every
+  20 minutes;
+- uses the machine's host name (`VOX-SAT-0003.local`), or `UxPlay-<device id>.local` if that fails;
+- keeps a service instance name with a dot in it as one label;
+- logs its interfaces and any failed send as `mdnsd: ...` lines on stdout.
+
+Unicast replies (legacy, QU and direct queries) go only to a sender on the link the query came in
+on: the interface's IPv4 subnet, or IPv6 link-local with that interface's scope (RFC 6762 section
+11). An off-link QU question gets the rate-limited multicast answer instead; an off-link legacy or
+direct query gets nothing.
+
+Interfaces: it uses those that are up, have multicast and a default gateway, and are not loopback,
+a tunnel, a host-side virtual switch (Hyper-V, WSL, VirtualBox, VMware) or a VPN adapter
+(TAP-Windows, ZeroTier, Wintun, WireGuard, Tailscale, AnyConnect). `UXPLAY_MDNS_IF` (environment,
+comma-separated interface names or IPv4 addresses) limits it to the interfaces it names, and lets
+a named interface with no gateway in. On macOS and the BSDs the gateway rule is not applied. It
+does not probe for name conflicts (RFC 6762 section 8.1).
 
 ## GPL notes
 

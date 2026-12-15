@@ -14,6 +14,12 @@
  *=================================================================
  * modified by fduncanh 2022, 2026
  * includes added code authored by kgbook, 2026
+ *
+ * Modified by Vox Audio Visual, 2026-12-15 (vox-uxplay): the host name comes
+ * from gethostname() after WSAStartup on Windows (it ran before WSAStartup and
+ * always fell back to "UxPlay.local", which every such receiver shared); the
+ * fallback is now "UxPlay-<device id>.local"; service instance names are
+ * passed as one label.
  */
 
 #include <assert.h>
@@ -36,6 +42,8 @@ typedef struct dnssd_private_s {
     char host_name[MDNSD_MAX_NAME];
     char raop_name[MDNSD_MAX_NAME];
     char airplay_name[MDNSD_MAX_NAME];
+    char raop_instance[MDNSD_MAX_LABEL + 1];
+    char airplay_instance[MDNSD_MAX_LABEL + 1];
 
     unsigned short raop_port;
     unsigned short airplay_port;
@@ -43,6 +51,9 @@ typedef struct dnssd_private_s {
     int airplay_registered;
 
     mdnsd_t *mdnsd;
+#ifdef WIN32
+    int wsa_started;
+#endif
 } dnssd_private_t;
 
 static void dnssd_sanitize_label(char *label)
@@ -59,16 +70,33 @@ static void dnssd_sanitize_label(char *label)
     }
 }
 
-static void dnssd_make_host_name(char *dst, size_t dst_len)
+static void dnssd_make_host_name(char *dst, size_t dst_len, const char *hwaddr)
 {
     char host[128];
 
+    /* On Windows, gethostname() fails until WSAStartup has run; the caller
+     * starts Winsock first (dnssd_private_init). */
     if (gethostname(host, sizeof(host)) || !host[0]) {
-        snprintf(host, sizeof(host), "UxPlay");
+        snprintf(host, sizeof(host), "UxPlay-%s", hwaddr);
     }
     host[sizeof(host) - 1] = '\0';
     dnssd_sanitize_label(host);
     snprintf(dst, dst_len, "%s.local", host);
+}
+
+/* Copy src into a DNS label of at most MDNSD_MAX_LABEL bytes, cutting at a
+ * UTF-8 character boundary. */
+static void dnssd_copy_label(char *dst, const char *src)
+{
+    size_t length = strlen(src);
+    if (length > MDNSD_MAX_LABEL) {
+        length = MDNSD_MAX_LABEL;
+        while (length > 0 && (((unsigned char) src[length]) & 0xc0) == 0x80) {
+            length--;
+        }
+    }
+    memcpy(dst, src, length);
+    dst[length] = '\0';
 }
 
 static int dnssd_prepare_names(dnssd_private_t *dnssd, dnssd_t *dnssd_public)
@@ -89,7 +117,14 @@ static int dnssd_prepare_names(dnssd_private_t *dnssd, dnssd_t *dnssd_public)
         return -1;
     }
 
-    dnssd_make_host_name(dnssd->host_name, sizeof(dnssd->host_name));
+    {
+        char raop_instance[MDNSD_MAX_NAME];
+        snprintf(raop_instance, sizeof(raop_instance), "%s@%s", hwaddr, dnssd_public->name);
+        dnssd_copy_label(dnssd->raop_instance, raop_instance);
+        dnssd_copy_label(dnssd->airplay_instance, dnssd_public->name);
+    }
+
+    dnssd_make_host_name(dnssd->host_name, sizeof(dnssd->host_name), hwaddr);
     return 0;
 }
 
@@ -172,6 +207,7 @@ static void dnssd_fill_airplay_service(dnssd_private_t *dnssd, mdnsd_service_t *
 {
     memset(service, 0, sizeof(*service));
     snprintf(service->type, sizeof(service->type), "%s", "_airplay._tcp.local");
+    snprintf(service->instance, sizeof(service->instance), "%s", dnssd->airplay_instance);
     snprintf(service->name, sizeof(service->name), "%s", dnssd->airplay_name);
     service->port = dnssd->airplay_port;
     service->txt = dnssd->airplay_record;
@@ -182,6 +218,7 @@ static void dnssd_fill_raop_service(dnssd_private_t *dnssd, mdnsd_service_t *ser
 {
     memset(service, 0, sizeof(*service));
     snprintf(service->type, sizeof(service->type), "%s", "_raop._tcp.local");
+    snprintf(service->instance, sizeof(service->instance), "%s", dnssd->raop_instance);
     snprintf(service->name, sizeof(service->name), "%s", dnssd->raop_name);
     service->port = dnssd->raop_port;
     service->txt = dnssd->raop_record;
@@ -210,7 +247,17 @@ dnssd_private_init(dnssd_t *dnssd_public, int *error)
         return NULL;
     }
 
+#ifdef WIN32
+    {
+        WSADATA wsa_data;
+        dnssd->wsa_started = WSAStartup(MAKEWORD(2, 2), &wsa_data) == 0;
+    }
+#endif
+
     if (dnssd_prepare_names(dnssd, dnssd_public)) {
+#ifdef WIN32
+        if (dnssd->wsa_started) WSACleanup();
+#endif
         free(dnssd);
         if (error) *error = DNSSD_ERROR_HWADDRLEN;
         return NULL;
@@ -218,6 +265,9 @@ dnssd_private_init(dnssd_t *dnssd_public, int *error)
 
     dnssd->mdnsd = mdnsd_init(dnssd->host_name);
     if (!dnssd->mdnsd) {
+#ifdef WIN32
+        if (dnssd->wsa_started) WSACleanup();
+#endif
         free(dnssd);
         if (error) *error = DNSSD_ERROR_OUTOFMEM;
         return NULL;
@@ -258,6 +308,9 @@ dnssd_private_destroy(void *private)
         dnssd_private_t *dnssd = (dnssd_private_t *) private;
         dnssd_private_unregister(dnssd);
         mdnsd_destroy(dnssd->mdnsd);
+#ifdef WIN32
+        if (dnssd->wsa_started) WSACleanup();
+#endif
         free(dnssd);
     }
 }

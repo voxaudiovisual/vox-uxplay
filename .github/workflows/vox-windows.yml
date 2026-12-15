@@ -5,13 +5,14 @@
 # license texts and a source note) and its corresponding source zip. ARTIFACT ONLY: this workflow never creates a release or a tag.
 # See VOX-BUILD.md for the layout, the plugin list and the GPL notes.
 #
-# Two builds by default:
+# Two builds on a pull request:
 #   v1.73.7   the latest upstream release tag. Service discovery uses Apple Bonjour (dns_sd), so the
 #             box needs the Apple Bonjour service at runtime. CI builds against the open-source
 #             dns_sd.h from apple-oss-distributions/mDNSResponder and an import library made with
 #             dlltool, so the Bonjour SDK installer is not needed to compile.
-#   1.74-dev  upstream master at a pinned commit (UxPlay 1.74, unreleased). It has UxPlay's own
-#             mDNS responder (lib/mdnsd), so the box needs no Bonjour.
+#   vox-mdnsd the pull request's own head: UxPlay 1.74-dev (upstream master, pinned below) with the
+#             Vox changes to UxPlay's own mDNS responder (lib/mdnsd), so the box needs no Bonjour.
+#             The smoke test runs vox/mdns-check.py against it (VOX-BUILD.md, "What CI checks").
 #
 # workflow_dispatch builds one ref of your choice. Every action is pinned to a full commit SHA; the
 # comment names the version.
@@ -23,6 +24,7 @@ on:
       - '.github/workflows/vox-windows.yml'
       - 'vox/**'
       - 'VOX-BUILD.md'
+      - 'lib/mdnsd/**'
   workflow_dispatch:
     inputs:
       ref:
@@ -44,7 +46,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Pinned upstream master for the 1.74-dev build (FDH2/UxPlay, 2026-12-14).
+  # Upstream master the 1.74-dev line is based on (FDH2/UxPlay, 2026-12-14). A pull request builds
+  # its own head, which carries this commit plus the Vox lib/mdnsd changes.
   UXPLAY_174_DEV_SHA: bdd15cc96fe526a55108ca9138e08ed79378d20d
   # dns_sd.h from Apple's open-source mDNSResponder (3-clause BSD), tag mDNSResponder-2881.120.11.
   DNSSD_H_URL: https://raw.githubusercontent.com/apple-oss-distributions/mDNSResponder/641cdf73ef46e1824895cbc44ad8ac7647da2479/mDNSShared/dns_sd.h
@@ -61,12 +64,13 @@ jobs:
           EVENT: ${{ github.event_name }}
           IN_REF: ${{ inputs.ref }}
           IN_MDNS: ${{ inputs.mdns }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT" = "workflow_dispatch" ]; then
             name="$(printf '%s' "$IN_REF" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40)-$IN_MDNS"
             m=$(jq -cn --arg r "$IN_REF" --arg d "$IN_MDNS" --arg n "$name" '{include:[{name:$n,ref:$r,mdns:$d}]}')
           else
-            m=$(jq -cn --arg s "$UXPLAY_174_DEV_SHA" '{include:[{name:"v1.73.7-bonjour",ref:"v1.73.7",mdns:"bonjour"},{name:"1.74-dev-mdnsd",ref:$s,mdns:"internal"}]}')
+            m=$(jq -cn --arg s "$PR_HEAD" '{include:[{name:"v1.73.7-bonjour",ref:"v1.73.7",mdns:"bonjour"},{name:"vox-mdnsd",ref:$s,mdns:"internal"}]}')
           fi
           echo "matrix=$m" >> "$GITHUB_OUTPUT"
           echo "$m"
@@ -144,6 +148,15 @@ jobs:
       - name: Build
         working-directory: src
         run: ninja -C build
+
+      - name: Unit tests for lib/mdnsd (internal builds that carry them)
+        if: matrix.mdns == 'internal'
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [ ! -f lib/mdnsd/test/mdnsd_test.c ]; then echo "no lib/mdnsd/test at this ref"; exit 0; fi
+          gcc -Wall -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c lib/compat.c -o mdnsd_test.exe -lws2_32 -liphlpapi
+          ./mdnsd_test.exe
 
       - name: Bundle uxplay.exe with its runtime
         env:
