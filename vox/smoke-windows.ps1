@@ -7,7 +7,9 @@
 #        path C: -vrtp "config-interval=1 ! ..."   log kept as ci-startup-vrtp.txt
 #      An early exit, a pipeline parse failure, a missing element or any "*** ERROR:" line fails it.
 #   4. internal (lib/mdnsd) builds: with uxplay running, vox/mdns-check.py asks for it the way iOS
-#      and plain resolvers do and checks every answer (log kept as ci-mdns-check.txt).
+#      and plain resolvers do and checks every answer (log kept as ci-mdns-check.txt). It runs a
+#      second time with UXPLAY_MDNS_IF set to the runner's IPv4, as Vox Cast sets it
+#      (ci-mdns-check-mdns-if.txt).
 param([Parameter(Mandatory = $true)][string]$Root, [string]$Mdns = 'internal')
 $ErrorActionPreference = 'Stop'
 
@@ -91,25 +93,38 @@ function Invoke-UxPlayRun([string]$Name, [string]$ArgLine) {
 
 # Service discovery, internal builds: start uxplay as Vox Cast does, then let vox/mdns-check.py ask
 # for it (multicast browse, legacy query, known answer, AAAA) on this runner's own network adapter.
-function Invoke-MdnsCheck {
-  Write-Host '== mDNS check: vox/mdns-check.py against a running uxplay'
+# Run twice: with UXPLAY_MDNS_IF unset, and set to the runner's IPv4 address the way Vox Cast sets
+# it to the casting NIC's address (the SAT-0003 failure, 2026-12-15). Both runs also record who
+# else holds UDP 5353 (Windows' own mDNS in dnscache), since uxplay shares the port with it.
+function Invoke-MdnsCheck([string]$Name, [string]$MdnsIf) {
+  Write-Host "== mDNS check ($Name): vox/mdns-check.py against a running uxplay"
   if (-not $python) { return @('python is not on this runner, so the mDNS check cannot run') }
-  $log = Join-Path $Root 'ci-mdns-check.txt'
-  $out = Join-Path $env:RUNNER_TEMP 'uxplay-mdns-stdout.txt'
-  $err = Join-Path $env:RUNNER_TEMP 'uxplay-mdns-stderr.txt'
+  $log = Join-Path $Root "ci-mdns-check$Name.txt"
+  $out = Join-Path $env:RUNNER_TEMP "uxplay-mdns$Name-stdout.txt"
+  $err = Join-Path $env:RUNNER_TEMP "uxplay-mdns$Name-stderr.txt"
   $argLine = '-n VoxCI -nh -p -nofreeze -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=5000"'
+  if ($MdnsIf) { $env:UXPLAY_MDNS_IF = $MdnsIf } else { Remove-Item Env:UXPLAY_MDNS_IF -ErrorAction SilentlyContinue }
   $p = Start-Process -FilePath $uxplay -ArgumentList $argLine -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
+  Remove-Item Env:UXPLAY_MDNS_IF -ErrorAction SilentlyContinue
   Start-Sleep -Seconds 6
+  $port = @(Get-NetUDPEndpoint -LocalPort 5353 -ErrorAction SilentlyContinue | ForEach-Object {
+      $proc = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue
+      $svc = @(Get-CimInstance Win32_Service -Filter "ProcessId=$($_.OwningProcess)" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) -join ','
+      "  $($_.LocalAddress):$($_.LocalPort) pid $($_.OwningProcess) $($proc.ProcessName) $svc"
+    })
   $check = & $python -I $mdnsCheck VoxCI 2>&1 | ForEach-Object { "$_" }
   $code = $LASTEXITCODE
   $exited = $p.HasExited
   if (-not $exited) { Stop-Process -Id $p.Id -Force; Start-Sleep -Milliseconds 500 }
-  $lines = @("---- vox/mdns-check.py VoxCI (exit $code)") + $check + @('', "---- uxplay $argLine") + @(Get-Content $out) + @('---- stderr ----') + @(Get-Content $err)
+  $lines = @("---- UXPLAY_MDNS_IF=$(if ($MdnsIf) { $MdnsIf } else { '(unset)' })", '---- UDP 5353 holders while uxplay ran:') + $port +
+    @("---- vox/mdns-check.py VoxCI (exit $code)") + $check + @('', "---- uxplay $argLine") + @(Get-Content $out) + @('---- stderr ----') + @(Get-Content $err)
   Set-Content -Path $log -Value $lines
   $lines | Write-Host
+  $text = (Get-Content $out -Raw)
   $problems = @()
-  if ($exited) { $problems += "uxplay exited by itself during the mDNS check (exit $($p.ExitCode))" }
-  if ($code -ne 0) { $problems += "vox/mdns-check.py failed (exit $code); see ci-mdns-check.txt" }
+  if ($exited) { $problems += "uxplay exited by itself during the mDNS check $Name (exit $($p.ExitCode))" }
+  if ($code -ne 0) { $problems += "vox/mdns-check.py failed (exit $code); see ci-mdns-check$Name.txt" }
+  if ($MdnsIf -and $text -notmatch [regex]::Escape("IPv4 $MdnsIf joined")) { $problems += "with UXPLAY_MDNS_IF=$MdnsIf uxplay did not join that address; see ci-mdns-check$Name.txt" }
   return $problems
 }
 
@@ -117,7 +132,12 @@ if ($runUxplay) {
   $all = @()
   $all += Invoke-UxPlayRun 'd3d11' '-n VoxCI -nh -p -nofreeze -vs d3d11videosink -fs'
   $all += Invoke-UxPlayRun 'vrtp' '-n VoxCI -nh -p -nofreeze -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=5000"'
-  if ($Mdns -eq 'internal') { $all += Invoke-MdnsCheck }
+  if ($Mdns -eq 'internal') {
+    $all += Invoke-MdnsCheck '' ''
+    # The runner's IPv4 toward the Internet: the address Vox Cast would pass for its casting NIC.
+    $ip = & $python -I -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(('192.0.2.1', 9)); print(s.getsockname()[0])"
+    $all += Invoke-MdnsCheck '-mdns-if' ("$ip".Trim())
+  }
   if ($all.Count -gt 0) { Write-Error ("uxplay startup failed:`n" + ($all -join "`n")) }
 }
 'smoke test passed' | Write-Host

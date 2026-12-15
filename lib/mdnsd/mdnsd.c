@@ -34,7 +34,11 @@
  *  out loopback, tunnels, host-side virtual switches, VPN adapters and, unless
  *  UXPLAY_MDNS_IF (comma-separated interface names or IPv4 addresses) names
  *  them, interfaces with no default gateway; when set, UXPLAY_MDNS_IF limits
- *  the interfaces to the ones it names.
+ *  the interfaces to the ones it names. A named host-side virtual switch is
+ *  used (Vox, 2026-12-15: a Hyper-V external switch carries the LAN); a named
+ *  VPN adapter is not. With UXPLAY_MDNS_IF unset and nothing else usable, a
+ *  host-side switch with a default gateway is used. Skipped adapters are
+ *  logged ("mdnsd: skipped: ...").
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -140,7 +144,14 @@ typedef struct {
     int joined[2];
     uint64_t last_multicast[2][GROUP_COUNT];
     int send_error[2];            /* last send error logged, so it logs once */
+    int admitted;                 /* MDNS_ADMIT_*: why a host-side virtual switch is in, else 0 */
 } mdns_iface_t;
+
+/* Why an interface the default rules would skip is in. */
+#define MDNS_ADMIT_NAMED 1        /* UXPLAY_MDNS_IF names it */
+#define MDNS_ADMIT_FALLBACK 2     /* no other adapter qualified */
+
+#define MDNS_SKIPPED_MAX 1024
 
 typedef struct {
     unsigned char bytes[MDNS_SEND_MAX];
@@ -166,6 +177,7 @@ struct mdnsd_s {
 
     mdns_iface_t ifaces[MDNS_MAX_IFACES];
     int iface_count;
+    char skipped[MDNS_SKIPPED_MAX];   /* adapters with an address the rules left out, for the log */
 
     int sock_fd[2];
     int running;
@@ -853,7 +865,10 @@ static int mdns_filter_set(void)
     return filter && *filter;
 }
 
-/* Does UXPLAY_MDNS_IF name this interface (by name or IPv4 address)? */
+/* Does UXPLAY_MDNS_IF name this interface? 0: no, MDNS_NAMED_NAME: by its
+ * name, MDNS_NAMED_ADDR: by this exact IPv4 address. */
+#define MDNS_NAMED_NAME 1
+#define MDNS_NAMED_ADDR 2
 static int mdns_iface_named(const char *name, uint32_t ipv4)
 {
     const char *filter = getenv("UXPLAY_MDNS_IF");
@@ -876,9 +891,11 @@ static int mdns_iface_named(const char *name, uint32_t ipv4)
         if (length - start > 0 && length - start < sizeof(token)) {
             memcpy(token, filter + start, length - start);
             token[length - start] = '\0';
-            if (mdns_label_equal(token, strlen(token), name, strlen(name)) ||
-                (*addr && !strcmp(token, addr))) {
-                return 1;
+            if (*addr && !strcmp(token, addr)) {
+                return MDNS_NAMED_ADDR;
+            }
+            if (name && mdns_label_equal(token, strlen(token), name, strlen(name))) {
+                return MDNS_NAMED_NAME;
             }
         }
         filter += strcspn(filter, ",;");
@@ -920,13 +937,33 @@ MDNS_MAYBE_UNUSED static int mdns_wide_contains_nocase(const wchar_t *text, cons
     return 0;
 }
 
-/* Windows: should this adapter be left out? Host-side virtual switches and VPN
- * adapters always are. With UXPLAY_MDNS_IF set, an adapter it does not name is.
- * An adapter with no default gateway (an AV or other isolated NIC) is, unless
- * UXPLAY_MDNS_IF names it. A VM's own "Microsoft Hyper-V Network Adapter" is a
- * real NIC and stays. */
+/* Why an adapter is left out (0: it is used). */
+#define MDNS_SKIP_NOT_NAMED 1     /* UXPLAY_MDNS_IF is set and does not name it */
+#define MDNS_SKIP_VPN 2           /* a VPN or tunnel adapter, even when named */
+#define MDNS_SKIP_HOST_SWITCH 3   /* a host-side virtual switch (Hyper-V, WSL, VirtualBox, VMware) */
+#define MDNS_SKIP_NO_GATEWAY 4    /* no default gateway and not named */
+
+MDNS_MAYBE_UNUSED static const char *mdns_skip_text(int reason)
+{
+    switch (reason) {
+    case MDNS_SKIP_NOT_NAMED: return "UXPLAY_MDNS_IF does not name it";
+    case MDNS_SKIP_VPN: return "VPN or tunnel adapter";
+    case MDNS_SKIP_HOST_SWITCH: return "host-side virtual switch";
+    case MDNS_SKIP_NO_GATEWAY: return "no default gateway";
+    default: return "used";
+    }
+}
+
+/* Windows: should this adapter be left out, and why? VPN and tunnel adapters
+ * always are, even when UXPLAY_MDNS_IF names them. With UXPLAY_MDNS_IF set, an
+ * adapter it does not name is. A host-side virtual switch (Hyper-V vEthernet,
+ * WSL, VirtualBox, VMware) is, unless UXPLAY_MDNS_IF names it or
+ * allow_host_switch is set: a Hyper-V external switch carries the box's LAN
+ * address, and Vox Cast names that address. An adapter with no default gateway
+ * (an AV or other isolated NIC) is, unless UXPLAY_MDNS_IF names it. A VM's own
+ * "Microsoft Hyper-V Network Adapter" is a real NIC and stays. */
 MDNS_MAYBE_UNUSED static int mdns_adapter_rejected(const wchar_t *description, const wchar_t *friendly,
-                                 int has_gateway, int filter_set, int named)
+                                 int has_gateway, int filter_set, int named, int allow_host_switch)
 {
     static const wchar_t *const host_virtual[] = {
         L"Hyper-V Virtual Ethernet", L"VirtualBox Host-Only", L"VMware Virtual Ethernet", L"WSL", NULL
@@ -934,13 +971,19 @@ MDNS_MAYBE_UNUSED static int mdns_adapter_rejected(const wchar_t *description, c
     static const wchar_t *const vpn[] = {
         L"TAP-Windows", L"ZeroTier", L"Wintun", L"WireGuard", L"Tailscale", L"AnyConnect", NULL
     };
+    int host_switch = 0;
 
     if (filter_set && !named) {
-        return 1;
+        return MDNS_SKIP_NOT_NAMED;
+    }
+    for (int i = 0; vpn[i]; i++) {
+        if (mdns_wide_contains_nocase(description, vpn[i]) || mdns_wide_contains_nocase(friendly, vpn[i])) {
+            return MDNS_SKIP_VPN;
+        }
     }
     for (int i = 0; host_virtual[i]; i++) {
         if (mdns_wide_contains_nocase(description, host_virtual[i])) {
-            return 1;
+            host_switch = 1;
         }
     }
     if (friendly) {
@@ -950,15 +993,33 @@ MDNS_MAYBE_UNUSED static int mdns_adapter_rejected(const wchar_t *description, c
             i++;
         }
         if (!prefix[i]) {
-            return 1;
+            host_switch = 1;
         }
     }
-    for (int i = 0; vpn[i]; i++) {
-        if (mdns_wide_contains_nocase(description, vpn[i]) || mdns_wide_contains_nocase(friendly, vpn[i])) {
-            return 1;
-        }
+    if (host_switch && !named && !allow_host_switch) {
+        return MDNS_SKIP_HOST_SWITCH;
     }
-    return !has_gateway && !named;
+    return !has_gateway && !named ? MDNS_SKIP_NO_GATEWAY : 0;
+}
+
+/* Is this a host-side virtual switch (for the log line)? */
+MDNS_MAYBE_UNUSED static int mdns_adapter_is_host_switch(const wchar_t *description, const wchar_t *friendly)
+{
+    return mdns_adapter_rejected(description, friendly, 1, 0, 0, 0) == MDNS_SKIP_HOST_SWITCH;
+}
+
+/* Add "name" (reason) to the skipped list, for the log. */
+static void mdns_note_skipped(char *skipped, size_t skipped_len, const char *name, int reason)
+{
+    size_t used;
+    if (!skipped || !skipped_len) {
+        return;
+    }
+    used = strlen(skipped);
+    if (used + 1 < skipped_len) {
+        snprintf(skipped + used, skipped_len - used, "%s\"%s\" (%s)", used ? ", " : "", name,
+                 mdns_skip_text(reason));
+    }
 }
 
 /* POSIX: the same rules by interface name (tunnels mostly fail IFF_MULTICAST or
@@ -968,15 +1029,15 @@ MDNS_MAYBE_UNUSED static int mdns_ifname_rejected(const char *name, int has_gate
     static const char *const vpn[] = { "tun", "tap", "wg", "zt", "utun", "tailscale", NULL };
 
     if (filter_set && !named) {
-        return 1;
+        return MDNS_SKIP_NOT_NAMED;
     }
     for (int i = 0; vpn[i]; i++) {
         size_t n = strlen(vpn[i]);
         if (strlen(name) >= n && mdns_label_equal(name, n, vpn[i], n)) {
-            return 1;
+            return MDNS_SKIP_VPN;
         }
     }
-    return !has_gateway && !named;
+    return !has_gateway && !named ? MDNS_SKIP_NO_GATEWAY : 0;
 }
 
 /* RFC 6762 section 11: a unicast reply goes only to a sender on the link the
@@ -1005,7 +1066,7 @@ static int mdns_source_on_link(int family, const mdns_iface_t *iface, const stru
 }
 
 #ifdef WIN32
-static int mdns_scan_ifaces(mdns_iface_t *out, int max)
+static int mdns_scan_pass(mdns_iface_t *out, int max, int allow_host_switch, char *skipped, size_t skipped_len)
 {
     ULONG buflen = 16384;
     PIP_ADAPTER_ADDRESSES addresses = NULL;
@@ -1030,6 +1091,8 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
 
     for (PIP_ADAPTER_ADDRESSES a = addresses; a && count < max; a = a->Next) {
         mdns_iface_t iface;
+        int named = 0;
+        int reason;
 
         if (a->OperStatus != IfOperStatusUp ||
             a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL ||
@@ -1054,10 +1117,16 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
             }
             if (sa->sa_family == AF_INET) {
                 uint32_t addr = ((struct sockaddr_in *) sa)->sin_addr.s_addr;
-                if (!iface.ipv4 || (mdns_is_apipa(iface.ipv4) && !mdns_is_apipa(addr))) {
+                int addr_named = mdns_iface_named(NULL, addr) == MDNS_NAMED_ADDR;
+                /* The address UXPLAY_MDNS_IF names wins; else the first that is not APIPA. */
+                if (!iface.ipv4 || (addr_named && named != MDNS_NAMED_ADDR) ||
+                    (named != MDNS_NAMED_ADDR && mdns_is_apipa(iface.ipv4) && !mdns_is_apipa(addr))) {
                     unsigned int prefix = u->OnLinkPrefixLength;
                     iface.ipv4 = addr;
                     iface.mask4 = prefix ? htonl(prefix >= 32 ? 0xffffffffu : ~(0xffffffffu >> prefix)) : 0;
+                    if (addr_named) {
+                        named = MDNS_NAMED_ADDR;
+                    }
                 }
             } else if (sa->sa_family == AF_INET6 && a->Ipv6IfIndex) {
                 struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) sa;
@@ -1071,13 +1140,37 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
         if (!iface.ipv4 && !iface.has_ipv6) {
             continue;
         }
-        if (mdns_adapter_rejected(a->Description, a->FriendlyName, a->FirstGatewayAddress != NULL,
-                                  filter_set, mdns_iface_named(iface.name, iface.ipv4))) {
+        if (!named) {
+            named = mdns_iface_named(iface.name, iface.ipv4);
+        }
+        reason = mdns_adapter_rejected(a->Description, a->FriendlyName, a->FirstGatewayAddress != NULL,
+                                       filter_set, named, allow_host_switch);
+        if (reason) {
+            mdns_note_skipped(skipped, skipped_len, iface.name, reason);
             continue;
+        }
+        if (mdns_adapter_is_host_switch(a->Description, a->FriendlyName)) {
+            iface.admitted = named ? MDNS_ADMIT_NAMED : MDNS_ADMIT_FALLBACK;
         }
         out[count++] = iface;
     }
     free(addresses);
+    return count;
+}
+
+/* The adapters to use. With UXPLAY_MDNS_IF unset and no adapter passing the
+ * rules, a host-side virtual switch with a default gateway (a Hyper-V external
+ * switch carrying the LAN) is used rather than nothing. */
+static int mdns_scan_ifaces(mdns_iface_t *out, int max, char *skipped, size_t skipped_len)
+{
+    int count;
+    if (skipped && skipped_len) {
+        skipped[0] = '\0';
+    }
+    count = mdns_scan_pass(out, max, 0, skipped, skipped_len);
+    if (!count && !mdns_filter_set()) {
+        count = mdns_scan_pass(out, max, 1, NULL, 0);
+    }
     return count;
 }
 #else
@@ -1124,12 +1217,15 @@ static int mdns_has_gateway(const char *ifname)
 }
 #endif
 
-static int mdns_scan_ifaces(mdns_iface_t *out, int max)
+static int mdns_scan_ifaces(mdns_iface_t *out, int max, char *skipped, size_t skipped_len)
 {
     struct ifaddrs *ifaddr = NULL;
     int count = 0;
     int filter_set = mdns_filter_set();
 
+    if (skipped && skipped_len) {
+        skipped[0] = '\0';
+    }
     if (getifaddrs(&ifaddr) == -1) {
         return 0;
     }
@@ -1177,11 +1273,17 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
     /* Drop the ones without an address and the ones the rules leave out. */
     int kept = 0;
     for (int i = 0; i < count; i++) {
-        if ((out[i].ipv4 || out[i].has_ipv6) && out[i].index4 &&
-            !mdns_ifname_rejected(out[i].name, mdns_has_gateway(out[i].name), filter_set,
-                                  mdns_iface_named(out[i].name, out[i].ipv4))) {
-            out[kept++] = out[i];
+        int reason;
+        if (!(out[i].ipv4 || out[i].has_ipv6) || !out[i].index4) {
+            continue;
         }
+        reason = mdns_ifname_rejected(out[i].name, mdns_has_gateway(out[i].name), filter_set,
+                                      mdns_iface_named(out[i].name, out[i].ipv4));
+        if (reason) {
+            mdns_note_skipped(skipped, skipped_len, out[i].name, reason);
+            continue;
+        }
+        out[kept++] = out[i];
     }
     return kept;
 }
@@ -1195,7 +1297,8 @@ static int mdns_iface_lists_equal(const mdns_iface_t *a, int na, const mdns_ifac
     for (int i = 0; i < na; i++) {
         if (strcmp(a[i].name, b[i].name) || a[i].index4 != b[i].index4 ||
             a[i].index6 != b[i].index6 || a[i].ipv4 != b[i].ipv4 ||
-            a[i].has_ipv6 != b[i].has_ipv6 || memcmp(a[i].ipv6, b[i].ipv6, 16)) {
+            a[i].has_ipv6 != b[i].has_ipv6 || memcmp(a[i].ipv6, b[i].ipv6, 16) ||
+            a[i].admitted != b[i].admitted) {
             return 0;
         }
     }
@@ -1375,11 +1478,19 @@ static int mdns_open_sockets_locked(mdnsd_t *mdnsd)
         if (iface->has_ipv6) {
             inet_ntop(AF_INET6, iface->ipv6, addr6, sizeof(addr6));
         }
-        mdns_log("interface \"%s\" (index %u): IPv4 %s %s, IPv6 %s %s", iface->name, iface->index4,
-                 addr4, state[FAM4], addr6, state[FAM6]);
+        mdns_log("interface \"%s\" (index %u): IPv4 %s %s, IPv6 %s %s%s", iface->name, iface->index4,
+                 addr4, state[FAM4], addr6, state[FAM6],
+                 iface->admitted == MDNS_ADMIT_NAMED ? " (host-side virtual switch, named in UXPLAY_MDNS_IF)" :
+                 iface->admitted == MDNS_ADMIT_FALLBACK ? " (host-side virtual switch, no other adapter qualified)" : "");
+    }
+    if (mdnsd->skipped[0]) {
+        mdns_log("skipped: %s", mdnsd->skipped);
     }
     if (!mdnsd->iface_count) {
-        mdns_log("no usable network interface yet; checking again every %d s", MDNS_RESCAN_MS / 1000);
+        const char *filter = getenv("UXPLAY_MDNS_IF");
+        mdns_log("no usable network interface yet (UXPLAY_MDNS_IF %s%s%s); checking again every %d s",
+                 filter && *filter ? "\"" : "unset", filter && *filter ? filter : "", filter && *filter ? "\"" : "",
+                 MDNS_RESCAN_MS / 1000);
     }
 
     if (mdnsd->sock_fd[FAM4] == -1 && mdnsd->sock_fd[FAM6] == -1) {
@@ -1391,11 +1502,13 @@ static int mdns_open_sockets_locked(mdnsd_t *mdnsd)
 static void mdns_rescan_locked(mdnsd_t *mdnsd, int force)
 {
     mdns_iface_t scanned[MDNS_MAX_IFACES];
-    int count = mdns_scan_ifaces(scanned, MDNS_MAX_IFACES);
+    char skipped[MDNS_SKIPPED_MAX];
+    int count = mdns_scan_ifaces(scanned, MDNS_MAX_IFACES, skipped, sizeof(skipped));
 
     if (!force && mdns_iface_lists_equal(scanned, count, mdnsd->ifaces, mdnsd->iface_count)) {
         return;
     }
+    memcpy(mdnsd->skipped, skipped, sizeof(skipped));
     if (!force) {
         mdns_log("network interfaces changed");
     }
@@ -1939,7 +2052,7 @@ int mdnsd_start(mdnsd_t *mdnsd)
     }
 
     mdns_log("host name %s.local", mdnsd->host_label);
-    mdnsd->iface_count = mdns_scan_ifaces(mdnsd->ifaces, MDNS_MAX_IFACES);
+    mdnsd->iface_count = mdns_scan_ifaces(mdnsd->ifaces, MDNS_MAX_IFACES, mdnsd->skipped, sizeof(mdnsd->skipped));
     ret = mdns_open_sockets_locked(mdnsd);
     if (ret) {
         mdns_close_sockets_locked(mdnsd);

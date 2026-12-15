@@ -130,6 +130,7 @@ vox-uxplay-<name>-win-x64/
   ci-startup-d3d11.txt        uxplay's console output from the 8 s path D start in CI (1.74 builds only)
   ci-startup-vrtp.txt         the same for the path C (-vrtp) start
   ci-mdns-check.txt           vox/mdns-check.py's answers and uxplay's output (internal builds only)
+  ci-mdns-check-mdns-if.txt  the same with UXPLAY_MDNS_IF set to the runner's IPv4 (internal builds only)
 ```
 
 GStreamer finds its plugins and scanner relative to `bin/libgstreamer-1.0-0.dll`, so keep the
@@ -207,7 +208,19 @@ Interfaces: it uses those that are up, have multicast and a default gateway, and
 a tunnel, a host-side virtual switch (Hyper-V, WSL, VirtualBox, VMware) or a VPN adapter
 (TAP-Windows, ZeroTier, Wintun, WireGuard, Tailscale, AnyConnect). `UXPLAY_MDNS_IF` (environment,
 comma-separated interface names or IPv4 addresses) limits it to the interfaces it names, and lets
-a named interface with no gateway in. On macOS and the BSDs the gateway rule is not applied. It
+a named interface with no gateway in.
+
+**2026-12-15 (later), interface rules after SAT-0003 lost AirPlay.** An interface that
+`UXPLAY_MDNS_IF` names (by its name or by one of its exact IPv4 addresses) is used even when it is
+a host-side virtual switch: on a box with a Hyper-V external switch the LAN address sits on
+`vEthernet (...)`, and Vox Cast names that address. The named address becomes the one advertised
+when the adapter has several. VPN and tunnel adapters stay out even when named. With
+`UXPLAY_MDNS_IF` unset and no adapter passing the rules, a host-side virtual switch with a default
+gateway is used rather than nothing. Every interface log line notes a switch let in this way, and a
+`mdnsd: skipped: "<name>" (<reason>), ...` line lists the adapters with an address that the rules
+left out, so the box's own log shows why an adapter is not used. CI runs the mDNS check a second
+time with `UXPLAY_MDNS_IF` set to the runner's IPv4, and the unit test scans the runner's real
+adapters with `UXPLAY_MDNS_IF` set to each one's address. On macOS and the BSDs the gateway rule is not applied. It
 does not probe for name conflicts (RFC 6762 section 8.1).
 
 ## GPL notes
