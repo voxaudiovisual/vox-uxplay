@@ -50,11 +50,12 @@ if ($bad.Count -gt 0) {
 "all $($elements.Count) elements found" | Write-Host
 
 if ($runUxplay) {
-  Write-Host '== uxplay startup (8 s, debug log)'
+  Write-Host '== uxplay startup (8 s)'
   $log = Join-Path $Root 'ci-startup-log.txt'
   $err = Join-Path $env:RUNNER_TEMP 'uxplay-stderr.txt'
-  # The planned Vox Cast arguments: pinned name, legacy pinned ports (-p: TCP 7000,7001,7100; UDP 6000,6001,7011), debug logging. No -nohold.
-  $p = Start-Process -FilePath $uxplay -ArgumentList @('-n', 'VoxCI', '-nh', '-p', '-d') `
+  # The planned Vox Cast arguments: pinned name, legacy pinned ports (-p: TCP 7000,7001,7100; UDP 6000,6001,7011). No -nohold.
+  # No -d: on Windows uxplay leaves stdout unbuffered only without -d (uxplay.cpp main, setbuf(stdout, NULL)), and a pipe reader needs that.
+  $p = Start-Process -FilePath $uxplay -ArgumentList @('-n', 'VoxCI', '-nh', '-p') `
     -RedirectStandardOutput $log -RedirectStandardError $err -NoNewWindow -PassThru
   Start-Sleep -Seconds 8
   $exited = $p.HasExited
