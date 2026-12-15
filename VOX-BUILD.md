@@ -100,6 +100,9 @@ packages CI uses.
     never appears, or on `gst_parse_launch failed`, `no element` or any `*** ERROR:` line.
   - A Bonjour build can't load `uxplay.exe` on the runner, which has no `dnssd.dll`. For that
     build, only `gst-inspect` checks the plugins.
+- **lib/mdnsd unit tests (internal builds).** `lib/mdnsd/test/mdnsd_test.c` checks the on-link rule
+  for unicast replies (including a legacy query through the real handler over loopback), the
+  adapter rules and `UXPLAY_MDNS_IF`.
 - **Service discovery (internal builds).** With uxplay running, `vox/mdns-check.py` asks for it on
   the runner's own adapter and fails the build unless:
   - a multicast browse from port 5353 gets a multicast answer: the PTR, with SRV, TXT and the A
@@ -195,10 +198,17 @@ Windows. The changed responder:
 - keeps a service instance name with a dot in it as one label;
 - logs its interfaces and any failed send as `mdnsd: ...` lines on stdout.
 
-`UXPLAY_MDNS_IF` (environment, comma-separated interface names or IPv4 addresses) limits the
-interfaces it uses. Without it, every interface that is up, has multicast and is not loopback, a
-tunnel or a host-side virtual switch is used. It does not probe for name conflicts (RFC 6762
-section 8.1).
+Unicast replies (legacy, QU and direct queries) go only to a sender on the link the query came in
+on: the interface's IPv4 subnet, or IPv6 link-local with that interface's scope (RFC 6762 section
+11). An off-link QU question gets the rate-limited multicast answer instead; an off-link legacy or
+direct query gets nothing.
+
+Interfaces: it uses those that are up, have multicast and a default gateway, and are not loopback,
+a tunnel, a host-side virtual switch (Hyper-V, WSL, VirtualBox, VMware) or a VPN adapter
+(TAP-Windows, ZeroTier, Wintun, WireGuard, Tailscale, AnyConnect). `UXPLAY_MDNS_IF` (environment,
+comma-separated interface names or IPv4 addresses) limits it to the interfaces it names, and lets
+a named interface with no gateway in. On macOS and the BSDs the gateway rule is not applied. It
+does not probe for name conflicts (RFC 6762 section 8.1).
 
 ## GPL notes
 

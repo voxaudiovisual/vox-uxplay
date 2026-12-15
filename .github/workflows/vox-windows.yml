@@ -149,6 +149,15 @@ jobs:
         working-directory: src
         run: ninja -C build
 
+      - name: Unit tests for lib/mdnsd (internal builds that carry them)
+        if: matrix.mdns == 'internal'
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [ ! -f lib/mdnsd/test/mdnsd_test.c ]; then echo "no lib/mdnsd/test at this ref"; exit 0; fi
+          gcc -Wall -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c -o mdnsd_test.exe -lws2_32 -liphlpapi
+          ./mdnsd_test.exe
+
       - name: Bundle uxplay.exe with its runtime
         env:
           BUILD_NAME: ${{ matrix.name }}

@@ -30,8 +30,11 @@
  *  - announces at start (three times, 1 s and 2 s apart), when the
  *    interfaces change (checked every 30 s), and every 20 minutes;
  *  - logs its interfaces and any failed send on stdout ("mdnsd: ...").
- *  UXPLAY_MDNS_IF (comma-separated interface names or IPv4 addresses) limits
- *  the interfaces it uses.
+ *  Unicast replies go only to on-link senders (RFC 6762 section 11). It leaves
+ *  out loopback, tunnels, host-side virtual switches, VPN adapters and, unless
+ *  UXPLAY_MDNS_IF (comma-separated interface names or IPv4 addresses) names
+ *  them, interfaces with no default gateway; when set, UXPLAY_MDNS_IF limits
+ *  the interfaces to the ones it names.
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -47,6 +50,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <wchar.h>
+#include <wctype.h>
 
 #include "../compat.h"
 
@@ -842,14 +847,21 @@ static void mdns_schedule_announce_locked(mdnsd_t *mdnsd)
 
 /* -------------------------------------------------------------- interfaces */
 
-static int mdns_iface_allowed(const char *name, uint32_t ipv4)
+static int mdns_filter_set(void)
+{
+    const char *filter = getenv("UXPLAY_MDNS_IF");
+    return filter && *filter;
+}
+
+/* Does UXPLAY_MDNS_IF name this interface (by name or IPv4 address)? */
+static int mdns_iface_named(const char *name, uint32_t ipv4)
 {
     const char *filter = getenv("UXPLAY_MDNS_IF");
     char addr[INET_ADDRSTRLEN] = "";
     char token[128];
 
     if (!filter || !*filter) {
-        return 1;
+        return 0;
     }
     if (ipv4) {
         struct in_addr in;
@@ -882,18 +894,124 @@ static int mdns_is_apipa(uint32_t addr)
     return (ntohl(addr) & 0xffff0000u) == 0xa9fe0000u;
 }
 
-#ifdef WIN32
-static int mdns_wide_contains(const wchar_t *text, const wchar_t *part)
+/* Both rule sets build on every platform so the unit tests cover them. */
+#if defined(__GNUC__) || defined(__clang__)
+#define MDNS_MAYBE_UNUSED __attribute__((unused))
+#else
+#define MDNS_MAYBE_UNUSED
+#endif
+
+MDNS_MAYBE_UNUSED static int mdns_wide_contains_nocase(const wchar_t *text, const wchar_t *part)
 {
-    return text && wcsstr(text, part) != NULL;
+    size_t n;
+    if (!text || !part) {
+        return 0;
+    }
+    n = wcslen(part);
+    for (; *text; text++) {
+        size_t i = 0;
+        while (i < n && text[i] && towlower((wint_t) text[i]) == towlower((wint_t) part[i])) {
+            i++;
+        }
+        if (i == n) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
+/* Windows: should this adapter be left out? Host-side virtual switches and VPN
+ * adapters always are. With UXPLAY_MDNS_IF set, an adapter it does not name is.
+ * An adapter with no default gateway (an AV or other isolated NIC) is, unless
+ * UXPLAY_MDNS_IF names it. A VM's own "Microsoft Hyper-V Network Adapter" is a
+ * real NIC and stays. */
+MDNS_MAYBE_UNUSED static int mdns_adapter_rejected(const wchar_t *description, const wchar_t *friendly,
+                                 int has_gateway, int filter_set, int named)
+{
+    static const wchar_t *const host_virtual[] = {
+        L"Hyper-V Virtual Ethernet", L"VirtualBox Host-Only", L"VMware Virtual Ethernet", L"WSL", NULL
+    };
+    static const wchar_t *const vpn[] = {
+        L"TAP-Windows", L"ZeroTier", L"Wintun", L"WireGuard", L"Tailscale", L"AnyConnect", NULL
+    };
+
+    if (filter_set && !named) {
+        return 1;
+    }
+    for (int i = 0; host_virtual[i]; i++) {
+        if (mdns_wide_contains_nocase(description, host_virtual[i])) {
+            return 1;
+        }
+    }
+    if (friendly) {
+        const wchar_t *prefix = L"vEthernet";
+        size_t i = 0;
+        while (prefix[i] && friendly[i] && towlower((wint_t) friendly[i]) == towlower((wint_t) prefix[i])) {
+            i++;
+        }
+        if (!prefix[i]) {
+            return 1;
+        }
+    }
+    for (int i = 0; vpn[i]; i++) {
+        if (mdns_wide_contains_nocase(description, vpn[i]) || mdns_wide_contains_nocase(friendly, vpn[i])) {
+            return 1;
+        }
+    }
+    return !has_gateway && !named;
+}
+
+/* POSIX: the same rules by interface name (tunnels mostly fail IFF_MULTICAST or
+ * carry IFF_POINTOPOINT already). */
+MDNS_MAYBE_UNUSED static int mdns_ifname_rejected(const char *name, int has_gateway, int filter_set, int named)
+{
+    static const char *const vpn[] = { "tun", "tap", "wg", "zt", "utun", "tailscale", NULL };
+
+    if (filter_set && !named) {
+        return 1;
+    }
+    for (int i = 0; vpn[i]; i++) {
+        size_t n = strlen(vpn[i]);
+        if (strlen(name) >= n && mdns_label_equal(name, n, vpn[i], n)) {
+            return 1;
+        }
+    }
+    return !has_gateway && !named;
+}
+
+/* RFC 6762 section 11: a unicast reply goes only to a sender on the link the
+ * query came in on (else the responder is a reflector for spoofed queries).
+ * IPv4: same subnet as the interface. IPv6: link-local with that interface's
+ * scope. Checked even when IP_PKTINFO named the interface. */
+static int mdns_source_on_link(int family, const mdns_iface_t *iface, const struct sockaddr *from)
+{
+    if (!iface || !from) {
+        return 0;
+    }
+    if (family == FAM4) {
+        uint32_t src;
+        if (from->sa_family != AF_INET || !iface->ipv4 || !iface->mask4) {
+            return 0;
+        }
+        src = ((const struct sockaddr_in *) from)->sin_addr.s_addr;
+        return (src & iface->mask4) == (iface->ipv4 & iface->mask4);
+    } else {
+        const struct sockaddr_in6 *src = (const struct sockaddr_in6 *) from;
+        if (from->sa_family != AF_INET6 || !iface->index6) {
+            return 0;
+        }
+        return IN6_IS_ADDR_LINKLOCAL(&src->sin6_addr) && src->sin6_scope_id == iface->index6;
+    }
+}
+
+#ifdef WIN32
 static int mdns_scan_ifaces(mdns_iface_t *out, int max)
 {
     ULONG buflen = 16384;
     PIP_ADAPTER_ADDRESSES addresses = NULL;
     ULONG ret = ERROR_BUFFER_OVERFLOW;
     int count = 0;
+    int filter_set = mdns_filter_set();
 
     for (int attempt = 0; attempt < 3 && ret == ERROR_BUFFER_OVERFLOW; attempt++) {
         free(addresses);
@@ -902,7 +1020,8 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
             return 0;
         }
         ret = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                                   GAA_FLAG_SKIP_DNS_SERVER, NULL, addresses, &buflen);
+                                   GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS,
+                                   NULL, addresses, &buflen);
     }
     if (ret != NO_ERROR) {
         free(addresses);
@@ -916,15 +1035,6 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
             a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL ||
             a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_PROP_VIRTUAL ||
             (a->Flags & IP_ADAPTER_NO_MULTICAST)) {
-            continue;
-        }
-        /* Host-side virtual switches (Hyper-V, WSL, VirtualBox, VMware). A VM's
-         * own "Microsoft Hyper-V Network Adapter" is a real NIC and stays. */
-        if (mdns_wide_contains(a->Description, L"Hyper-V Virtual Ethernet") ||
-            mdns_wide_contains(a->Description, L"VirtualBox Host-Only") ||
-            mdns_wide_contains(a->Description, L"VMware Virtual Ethernet") ||
-            mdns_wide_contains(a->Description, L"WSL") ||
-            (a->FriendlyName && wcsncmp(a->FriendlyName, L"vEthernet", 9) == 0)) {
             continue;
         }
 
@@ -958,7 +1068,11 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
                 }
             }
         }
-        if ((!iface.ipv4 && !iface.has_ipv6) || !mdns_iface_allowed(iface.name, iface.ipv4)) {
+        if (!iface.ipv4 && !iface.has_ipv6) {
+            continue;
+        }
+        if (mdns_adapter_rejected(a->Description, a->FriendlyName, a->FirstGatewayAddress != NULL,
+                                  filter_set, mdns_iface_named(iface.name, iface.ipv4))) {
             continue;
         }
         out[count++] = iface;
@@ -967,10 +1081,54 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
     return count;
 }
 #else
+#ifdef __linux__
+/* A default route (IPv4 or IPv6) out of this interface, from /proc/net. */
+static int mdns_has_gateway(const char *ifname)
+{
+    char line[512];
+    int found = 0;
+    FILE *f = fopen("/proc/net/route", "r");
+
+    if (f) {
+        while (!found && fgets(line, sizeof(line), f)) {
+            char name[64];
+            unsigned long dest, gateway, flags;
+            if (sscanf(line, "%63s %lx %lx %lx", name, &dest, &gateway, &flags) == 4 &&
+                dest == 0 && (flags & 0x2) && !strcmp(name, ifname)) {
+                found = 1;
+            }
+        }
+        fclose(f);
+    }
+    if (!found && (f = fopen("/proc/net/ipv6_route", "r"))) {
+        while (!found && fgets(line, sizeof(line), f)) {
+            char dest[33], plen[3], src[33], splen[3], next_hop[33], name[64];
+            unsigned long metric, refcnt, use, flags;
+            if (sscanf(line, "%32s %2s %32s %2s %32s %lx %lx %lx %lx %63s", dest, plen, src, splen,
+                       next_hop, &metric, &refcnt, &use, &flags, name) == 10 &&
+                !strcmp(plen, "00") && strspn(next_hop, "0") != 32 && !strcmp(name, ifname)) {
+                found = 1;
+            }
+        }
+        fclose(f);
+    }
+    return found;
+}
+#else
+/* No portable source for per-interface default routes on macOS and the BSDs:
+ * keep the interface. */
+static int mdns_has_gateway(const char *ifname)
+{
+    (void) ifname;
+    return 1;
+}
+#endif
+
 static int mdns_scan_ifaces(mdns_iface_t *out, int max)
 {
     struct ifaddrs *ifaddr = NULL;
     int count = 0;
+    int filter_set = mdns_filter_set();
 
     if (getifaddrs(&ifaddr) == -1) {
         return 0;
@@ -1016,11 +1174,12 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
     }
     freeifaddrs(ifaddr);
 
-    /* Drop the ones without an address and the ones UXPLAY_MDNS_IF leaves out. */
+    /* Drop the ones without an address and the ones the rules leave out. */
     int kept = 0;
     for (int i = 0; i < count; i++) {
         if ((out[i].ipv4 || out[i].has_ipv6) && out[i].index4 &&
-            mdns_iface_allowed(out[i].name, out[i].ipv4)) {
+            !mdns_ifname_rejected(out[i].name, mdns_has_gateway(out[i].name), filter_set,
+                                  mdns_iface_named(out[i].name, out[i].ipv4))) {
             out[kept++] = out[i];
         }
     }
@@ -1507,6 +1666,7 @@ static void mdns_handle_packet(mdnsd_t *mdnsd, int family, const unsigned char *
     unsigned int answers = 0;
     unsigned int additional = 0;
     int any_qm = 0;
+    int on_link;
     unsigned short from_port;
     mdns_iface_t *iface;
     uint64_t now;
@@ -1551,8 +1711,14 @@ static void mdns_handle_packet(mdnsd_t *mdnsd, int family, const unsigned char *
         return;
     }
 
+    on_link = mdns_source_on_link(family, iface, (const struct sockaddr *) &info->from);
+
     if (from_port != MDNS_PORT) {
-        /* Legacy unicast (RFC 6762 6.7): a plain DNS resolver. Answer it alone. */
+        /* Legacy unicast (RFC 6762 6.7): a plain DNS resolver. Answer it alone,
+         * and only on-link (RFC 6762 11). */
+        if (!on_link) {
+            return;
+        }
         mdns_emit(mdnsd, iface, family, SEND_LEGACY, (const struct sockaddr *) &info->from,
                   info->from_len, answers, additional, 0, id, bytes + 12, offset - 12, qdcount);
         return;
@@ -1564,13 +1730,21 @@ static void mdns_handle_packet(mdnsd_t *mdnsd, int family, const unsigned char *
     }
 
     if (info->dst_known && !info->dst_multicast) {
-        /* A query sent to our own address (RFC 6762 5.5): answer by unicast. */
+        /* A query sent to our own address (RFC 6762 5.5): answer by unicast,
+         * on-link only. */
+        if (!on_link) {
+            return;
+        }
         mdns_emit(mdnsd, iface, family, SEND_UNICAST, (const struct sockaddr *) &info->from,
                   info->from_len, answers, additional, 0, 0, NULL, 0, 0);
         return;
     }
 
     now = mdns_now_ms();
+    if (!on_link) {
+        /* QU from off-link: no unicast; the rate-limited multicast below. */
+        any_qm = 1;
+    }
     if (!any_qm) {
         /* Every question asked for a unicast reply (QU, RFC 6762 5.4). */
         unsigned int stale = 0;
