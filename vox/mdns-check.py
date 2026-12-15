@@ -4,7 +4,9 @@
 Asks the way iOS and other clients do and checks every answer:
   1. A multicast browse (QM, from port 5353) for _airplay._tcp and _raop._tcp gets a MULTICAST answer:
      the PTR, with SRV, TXT and this host's A record in the additional section, and the SRV target is
-     this machine's own host name (not the shared fallback "UxPlay.local").
+     this machine's own host name (not the shared fallback "UxPlay.local"). The SRV and TXT owner names
+     equal the PTR target byte for byte (an instance name may hold spaces and '@', RFC 6763 4.1), for
+     _airplay and for _raop ("<hw>@<name>"), and no PTR carries the cache-flush bit.
   2. A legacy query (RFC 6762 6.7: from a port other than 5353) gets a unicast answer with the same
      ID, the question echoed, every TTL at most 10 and no cache-flush bit.
   3. A browse that lists the receiver's PTR as a known answer gets no PTR back (RFC 6762 7.1).
@@ -81,10 +83,11 @@ def parse(data):
             off += 10
             rdata_off = off
             off += rdlen
-            rec = {'name': '.'.join(labels).lower(), 'type': rtype, 'flush': bool(rclass & 0x8000),
+            rec = {'name': '.'.join(labels).lower(), 'raw': labels, 'type': rtype, 'flush': bool(rclass & 0x8000),
                    'ttl': ttl}
             if rtype == T_PTR:
-                rec['target'] = '.'.join(read_name(data, rdata_off)[0]).lower()
+                rec['raw_target'] = read_name(data, rdata_off)[0]
+                rec['target'] = '.'.join(rec['raw_target']).lower()
             elif rtype == T_SRV:
                 rec['port'] = struct.unpack('!H', data[rdata_off + 4:rdata_off + 6])[0]
                 rec['target'] = '.'.join(read_name(data, rdata_off + 6)[0]).lower()
@@ -179,6 +182,20 @@ def main():
         problems.append(f'1: no A {target} -> {ip} with the PTR (got {[r["addr"] for r in a]})')
     if any(r['type'] == T_PTR and r['flush'] for r in extra):
         problems.append('1: a shared PTR record carries the cache-flush bit')
+    for ptype in (ap_type, raop_type):
+        ptr = ptrs.get(ptype)
+        if not ptr:
+            continue
+        want = ptr['raw_target']
+        print(f'     PTR {ptype} -> {want!r}')
+        if ptype == raop_type and not want[0].endswith('@' + instance):
+            problems.append(f'1: RAOP instance is {want[0]!r}, want "<hw>@{instance}"')
+        for rtype, label in ((T_SRV, 'SRV'), (T_TXT, 'TXT')):
+            owners = [r['raw'] for r in extra if r['type'] == rtype and r['name'] == '.'.join(want).lower()]
+            if not owners:
+                problems.append(f'1: no {label} whose owner is the PTR target {want!r}')
+            elif any(o != want for o in owners):
+                problems.append(f'1: {label} owner {owners[0]!r} is not the PTR target {want!r}')
 
     # 2. Legacy unicast query from an ephemeral port.
     time.sleep(1.2)

@@ -97,14 +97,14 @@ function Invoke-MdnsCheck {
   $log = Join-Path $Root 'ci-mdns-check.txt'
   $out = Join-Path $env:RUNNER_TEMP 'uxplay-mdns-stdout.txt'
   $err = Join-Path $env:RUNNER_TEMP 'uxplay-mdns-stderr.txt'
-  $argLine = '-n VoxCI -nh -p -nofreeze -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=5000"'
+  $argLine = '-n "Vox CI Room" -nh -p -nofreeze -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=5000"'
   $p = Start-Process -FilePath $uxplay -ArgumentList $argLine -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
   Start-Sleep -Seconds 6
-  $check = & $python -I $mdnsCheck VoxCI 2>&1 | ForEach-Object { "$_" }
+  $check = & $python -I $mdnsCheck 'Vox CI Room' 2>&1 | ForEach-Object { "$_" }
   $code = $LASTEXITCODE
   $exited = $p.HasExited
   if (-not $exited) { Stop-Process -Id $p.Id -Force; Start-Sleep -Milliseconds 500 }
-  $lines = @("---- vox/mdns-check.py VoxCI (exit $code)") + $check + @('', "---- uxplay $argLine") + @(Get-Content $out) + @('---- stderr ----') + @(Get-Content $err)
+  $lines = @("---- vox/mdns-check.py 'Vox CI Room' (exit $code)") + $check + @('', "---- uxplay $argLine") + @(Get-Content $out) + @('---- stderr ----') + @(Get-Content $err)
   Set-Content -Path $log -Value $lines
   $lines | Write-Host
   $problems = @()

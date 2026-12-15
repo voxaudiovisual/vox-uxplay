@@ -685,7 +685,21 @@ static void mdns_send_packet(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
         if (family == FAM4) {
             struct in_addr ifaddr;
             ifaddr.s_addr = iface->ipv4;
-            setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *) &ifaddr, sizeof(ifaddr));
+            if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *) &ifaddr, sizeof(ifaddr)) != 0) {
+                int error = SOCKET_GET_ERROR();
+                int set = 0;
+#ifdef WIN32
+                /* Windows also takes the interface index, as 0.0.0.<index>. */
+                ifaddr.s_addr = htonl(iface->index4);
+                set = iface->index4 &&
+                      setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *) &ifaddr, sizeof(ifaddr)) == 0;
+#endif
+                if (!set && iface->send_error[family] != error) {
+                    mdns_log("IPv4 multicast interface \"%s\" not set: error %d (%s)", iface->name,
+                             error, SOCKET_ERROR_STRING(error));
+                    iface->send_error[family] = error;
+                }
+            }
             memset(&addr4, 0, sizeof(addr4));
             addr4.sin_family = AF_INET;
             addr4.sin_port = htons(MDNS_PORT);
@@ -1763,6 +1777,17 @@ static void mdns_handle_packet(mdnsd_t *mdnsd, int family, const unsigned char *
         answers = stale;
     } else {
         /* Multicast, at most once a second per record group (RFC 6762 6). */
+        int unicast_copy = on_link;
+        if (unicast_copy) {
+            /* A QM question from an on-link querier on port 5353 also gets its answer by
+             * unicast, before the rate limit. On SAT-0003 (Windows 11) the responder's IPv4
+             * multicast never reached the LAN while its unicast replies did, so Macs and
+             * iPhones that asked with QM saw nothing; Apple's mDNSResponder accepts a
+             * unicast response from a source on its own subnet. RFC 6762 section 6 still
+             * gets its multicast answer below. */
+            mdns_emit(mdnsd, iface, family, SEND_UNICAST, (const struct sockaddr *) &info->from,
+                      info->from_len, answers, additional, 0, 0, NULL, 0, 0);
+        }
         for (int rec = 0; rec < REC_COUNT; rec++) {
             int group = mdns_record_group(rec);
             if ((answers & REC_BIT(rec)) && iface->last_multicast[family][group] &&

@@ -6,7 +6,8 @@
  *   gcc -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c lib/compat.c -o mdnsd_test.exe -lws2_32 -liphlpapi
  *
  * Covers: the on-link rule for unicast replies (RFC 6762 section 11), including a full legacy
- * query through mdns_handle_packet over loopback; the Windows adapter rules (VPN, host-side
+ * query through mdns_handle_packet over loopback; instance names with a space and an '@' in the
+ * PTR target and the SRV and TXT owners (RFC 6763 4.1), and the cache-flush bit; the Windows adapter rules (VPN, host-side
  * virtual switches, no default gateway, UXPLAY_MDNS_IF); the POSIX interface-name rules.
  */
 #include "../mdnsd.c"
@@ -184,6 +185,132 @@ static void test_handle_packet(void)
     CHECK(n <= 0, "off-link legacy query (sender outside the interface's subnet): no unicast reply");
 }
 
+/* Find the next record of a type in a response; its owner (and, for PTR, its target) read
+ * through any compression pointers. Returns the class, or -1. */
+static int find_record(const unsigned char *pkt, size_t len, uint16_t want, mdns_name_t *owner,
+                       mdns_name_t *target)
+{
+    size_t off = 12;
+    uint16_t qd = mdns_read_u16(pkt + 4);
+    unsigned int rr = (unsigned int) mdns_read_u16(pkt + 6) + mdns_read_u16(pkt + 8) + mdns_read_u16(pkt + 10);
+    for (uint16_t i = 0; i < qd; i++) {
+        mdns_name_t skip;
+        if (mdns_read_name(pkt, len, &off, &skip)) return -1;
+        off += 4;
+    }
+    for (unsigned int i = 0; i < rr; i++) {
+        uint16_t type, klass, rdlength;
+        size_t rdata;
+        if (mdns_read_name(pkt, len, &off, owner) || off + 10 > len) return -1;
+        type = mdns_read_u16(pkt + off);
+        klass = mdns_read_u16(pkt + off + 2);
+        rdlength = mdns_read_u16(pkt + off + 8);
+        rdata = off + 10;
+        off = rdata + rdlength;
+        if (type != want) continue;
+        if (target) {
+            if (type == DNS_TYPE_SRV) rdata += 6;
+            if (mdns_read_name(pkt, len, &rdata, target)) return -1;
+        }
+        return klass;
+    }
+    return -1;
+}
+
+/* RFC 6763 section 4.1: an instance name is one label of UTF-8 and may hold spaces, '@' and
+ * dots. It must reach the wire unchanged in the PTR target and the SRV and TXT owners. */
+static void test_instance_names(void)
+{
+    const char *names[2] = { "Vox Showroom", "00E00F0063F6@Vox Showroom" };
+    mdnsd_t *m = mdnsd_init("VOX-SAT-0003.local");
+    mdnsd_service_t ap, raop;
+    mdns_iface_t i = iface4("10.10.30.175", "255.255.255.0", 7);
+    mdns_record_ctx_t ctx;
+    mdns_packet_t pkt;
+    const int ptr[2] = { REC_PTR_AP, REC_PTR_RAOP };
+    const int srv[2] = { REC_SRV_AP, REC_SRV_RAOP };
+    const int txt[2] = { REC_TXT_AP, REC_TXT_RAOP };
+
+    memset(&ap, 0, sizeof(ap));
+    memset(&raop, 0, sizeof(raop));
+    snprintf(ap.type, sizeof(ap.type), "_airplay._tcp.local");
+    snprintf(ap.instance, sizeof(ap.instance), "%s", names[0]);
+    snprintf(raop.type, sizeof(raop.type), "_raop._tcp.local");
+    snprintf(raop.instance, sizeof(raop.instance), "%s", names[1]);
+    ap.port = raop.port = 7000;
+    ap.registered = raop.registered = 1;
+    mdnsd_txt_add(&ap.txt, "deviceid", "00:e0:0f:00:63:f6");
+    mdnsd_txt_add(&raop.txt, "txtvers", "1");
+    mdnsd_set_services(m, &ap, &raop);
+
+    for (int mode = SEND_MULTICAST; mode <= SEND_LEGACY; mode++) {
+        for (int slot = 0; slot < 2; slot++) {
+            mdns_name_t owner, target, srv_owner, txt_owner, back;
+            char what[160];
+            int ptr_class, srv_class, txt_class;
+
+            ctx.iface = &i;
+            ctx.mode = (mdns_send_mode_t) mode;
+            ctx.goodbye = 0;
+            mdns_begin_packet(&pkt, 0, NULL, 0, 0);
+            /* Both services in one packet, so the second one's names are compressed. */
+            for (int s2 = 0; s2 < 2; s2++) {
+                mdns_put_record(m, &pkt, ptr[s2], &ctx);
+                mdns_put_record(m, &pkt, srv[s2], &ctx);
+                mdns_put_record(m, &pkt, txt[s2], &ctx);
+            }
+            mdns_set_u16(&pkt, 6, 6);
+
+            /* Skip to this slot's records: the first PTR, SRV and TXT are slot 0's. */
+            {
+                size_t off = 12;
+                int k = 0, seen_ptr = 0, seen_srv = 0, seen_txt = 0;
+                ptr_class = srv_class = txt_class = -1;
+                for (k = 0; k < 6; k++) {
+                    mdns_name_t o, t;
+                    uint16_t type, klass, rdlength;
+                    size_t rdata;
+                    if (mdns_read_name(pkt.bytes, pkt.length, &off, &o)) break;
+                    type = mdns_read_u16(pkt.bytes + off);
+                    klass = mdns_read_u16(pkt.bytes + off + 2);
+                    rdlength = mdns_read_u16(pkt.bytes + off + 8);
+                    rdata = off + 10;
+                    off = rdata + rdlength;
+                    if (type == DNS_TYPE_PTR && seen_ptr++ == slot) {
+                        mdns_read_name(pkt.bytes, pkt.length, &rdata, &t);
+                        owner = o; target = t; ptr_class = klass;
+                    } else if (type == DNS_TYPE_SRV && seen_srv++ == slot) {
+                        srv_owner = o; srv_class = klass;
+                    } else if (type == DNS_TYPE_TXT && seen_txt++ == slot) {
+                        txt_owner = o; txt_class = klass;
+                    }
+                }
+            }
+            (void) owner;
+            snprintf(what, sizeof(what), "mode %d: PTR target's first label is \"%s\" (space and '@' intact)",
+                     mode, names[slot]);
+            CHECK(ptr_class >= 0 && target.count == 4 && target.len[0] == strlen(names[slot]) &&
+                  memcmp(target.label[0], names[slot], target.len[0]) == 0, what);
+            snprintf(what, sizeof(what), "mode %d, %s: SRV owner equals PTR target", mode, names[slot]);
+            CHECK(srv_class >= 0 && mdns_name_equal(&srv_owner, &target) &&
+                  memcmp(srv_owner.label[0], names[slot], srv_owner.len[0]) == 0, what);
+            snprintf(what, sizeof(what), "mode %d, %s: TXT owner equals PTR target", mode, names[slot]);
+            CHECK(txt_class >= 0 && mdns_name_equal(&txt_owner, &target) &&
+                  memcmp(txt_owner.label[0], names[slot], txt_owner.len[0]) == 0, what);
+            snprintf(what, sizeof(what), "mode %d, %s: PTR is shared (no cache-flush bit)", mode, names[slot]);
+            CHECK(ptr_class == DNS_CLASS_IN, what);
+            snprintf(what, sizeof(what), "mode %d, %s: SRV and TXT cache-flush bit %s", mode, names[slot],
+                     mode == SEND_LEGACY ? "clear (legacy)" : "set");
+            CHECK(srv_class == (mode == SEND_LEGACY ? DNS_CLASS_IN : (DNS_CLASS_IN | DNS_CACHE_FLUSH)) &&
+                  txt_class == srv_class, what);
+            /* The writer's own reader must take the name back: equal to the registered one. */
+            CHECK(find_record(pkt.bytes, pkt.length, DNS_TYPE_PTR, &back, NULL) == DNS_CLASS_IN &&
+                  mdns_name_equal(&back, &m->type_name[0]), "first PTR owner is _airplay._tcp.local");
+        }
+    }
+    mdnsd_destroy(m);
+}
+
 int main(void)
 {
 #ifdef WIN32
@@ -194,6 +321,7 @@ int main(void)
     test_on_link();
     test_adapters();
     test_handle_packet();
+    test_instance_names();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
