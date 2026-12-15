@@ -1,0 +1,200 @@
+# Vox build of UxPlay for Windows x64 (MSYS2 UCRT64, as UxPlay's README describes for Windows).
+#
+# Builds uxplay.exe and uploads two CI artifacts: the binary zip (uxplay.exe, the DLLs it and its
+# GStreamer plugins load, a minimal GStreamer plugin set, gst-plugin-scanner and gst-inspect, the
+# license texts and a source note) and its corresponding source zip. ARTIFACT ONLY: this workflow never creates a release or a tag.
+# See VOX-BUILD.md for the layout, the plugin list and the GPL notes.
+#
+# Two builds by default:
+#   v1.73.7   the latest upstream release tag. Service discovery uses Apple Bonjour (dns_sd), so the
+#             box needs the Apple Bonjour service at runtime. CI builds against the open-source
+#             dns_sd.h from apple-oss-distributions/mDNSResponder and an import library made with
+#             dlltool, so the Bonjour SDK installer is not needed to compile.
+#   1.74-dev  upstream master at a pinned commit (UxPlay 1.74, unreleased). It has UxPlay's own
+#             mDNS responder (lib/mdnsd), so the box needs no Bonjour.
+#
+# workflow_dispatch builds one ref of your choice. Every action is pinned to a full commit SHA; the
+# comment names the version.
+name: vox-windows
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/vox-windows.yml'
+      - 'vox/**'
+      - 'VOX-BUILD.md'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'UxPlay tag, branch or commit to build (from this fork)'
+        required: true
+        default: 'v1.73.7'
+      mdns:
+        description: 'Service discovery: bonjour (dns_sd, needs Apple Bonjour on the box) or internal (UxPlay >= 1.74 lib/mdnsd)'
+        required: true
+        default: 'bonjour'
+        type: choice
+        options: [bonjour, internal]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vox-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned upstream master for the 1.74-dev build (FDH2/UxPlay, 2026-12-14).
+  UXPLAY_174_DEV_SHA: bdd15cc96fe526a55108ca9138e08ed79378d20d
+  # dns_sd.h from Apple's open-source mDNSResponder (3-clause BSD), tag mDNSResponder-2881.120.11.
+  DNSSD_H_URL: https://raw.githubusercontent.com/apple-oss-distributions/mDNSResponder/641cdf73ef46e1824895cbc44ad8ac7647da2479/mDNSShared/dns_sd.h
+  DNSSD_H_SHA256: 5d0ca50f207f6eb02e09d743f9b65d2ade65e8f81862dcd3703845b4fe87a9c1
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_REF: ${{ inputs.ref }}
+          IN_MDNS: ${{ inputs.mdns }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            name="$(printf '%s' "$IN_REF" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40)-$IN_MDNS"
+            m=$(jq -cn --arg r "$IN_REF" --arg d "$IN_MDNS" --arg n "$name" '{include:[{name:$n,ref:$r,mdns:$d}]}')
+          else
+            m=$(jq -cn --arg s "$UXPLAY_174_DEV_SHA" '{include:[{name:"v1.73.7-bonjour",ref:"v1.73.7",mdns:"bonjour"},{name:"1.74-dev-mdnsd",ref:$s,mdns:"internal"}]}')
+          fi
+          echo "matrix=$m" >> "$GITHUB_OUTPUT"
+          echo "$m"
+
+  build:
+    needs: plan
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Check out the Vox build scripts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: vox-ci
+          persist-credentials: false
+
+      - name: Check out UxPlay at ${{ matrix.ref }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ matrix.ref }}
+          path: src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up MSYS2 (UCRT64) with the build and runtime packages
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            zip
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-libplist
+            mingw-w64-ucrt-x86_64-gstreamer
+            mingw-w64-ucrt-x86_64-gst-plugins-base
+            mingw-w64-ucrt-x86_64-gst-plugins-good
+            mingw-w64-ucrt-x86_64-gst-plugins-bad
+            mingw-w64-ucrt-x86_64-gst-libav
+
+      - name: Bonjour dns_sd.h and import library (bonjour builds only)
+        if: matrix.mdns == 'bonjour'
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/bonjour-sdk"
+          mkdir -p "$sdk/Include" "$sdk/Lib/x64"
+          curl -fsSL "$DNSSD_H_URL" -o "$sdk/Include/dns_sd.h"
+          echo "$DNSSD_H_SHA256  $sdk/Include/dns_sd.h" | sha256sum -c -
+          # x64 has one calling convention, so the exports are undecorated.
+          dlltool -d vox-ci/vox/dnssd.def -D dnssd.dll -l "$sdk/Lib/x64/dnssd.lib"
+          echo "BONJOUR_SDK_HOME=$(cygpath -m "$sdk")" >> "$GITHUB_ENV"
+
+      - name: Configure
+        working-directory: src
+        env:
+          MDNS: ${{ matrix.mdns }}
+        run: |
+          set -euo pipefail
+          extra=()
+          # UxPlay >= 1.74 defaults to its own mdnsd on Windows; -DUSE_DNS_SD=1 selects Bonjour.
+          # v1.73.x has only the dns_sd path and ignores the flag.
+          if [ "$MDNS" = "bonjour" ]; then extra+=(-DUSE_DNS_SD=1); fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "${extra[@]}"
+
+      - name: Build
+        working-directory: src
+        run: ninja -C build
+
+      - name: Bundle uxplay.exe with its runtime
+        env:
+          BUILD_NAME: ${{ matrix.name }}
+          BUILD_REF: ${{ matrix.ref }}
+          MDNS: ${{ matrix.mdns }}
+        run: |
+          set -euo pipefail
+          bash vox-ci/vox/bundle-windows.sh src "dist/vox-uxplay-$BUILD_NAME-win-x64" "$BUILD_REF" "$MDNS" "$BUILD_NAME"
+
+      - name: Smoke test outside MSYS2 (clean PATH, bundled plugins only)
+        shell: pwsh
+        env:
+          BUILD_NAME: ${{ matrix.name }}
+          MDNS: ${{ matrix.mdns }}
+        run: |
+          $root = Resolve-Path "dist/vox-uxplay-$env:BUILD_NAME-win-x64"
+          & "vox-ci/vox/smoke-windows.ps1" -Root $root -Mdns $env:MDNS
+
+      - name: Corresponding source zip (every package in MANIFEST.txt, the UxPlay commit, the build scripts)
+        env:
+          BUILD_NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          bash vox-ci/vox/source-zip.sh src vox-ci "dist/vox-uxplay-$BUILD_NAME-win-x64" "dist/vox-uxplay-$BUILD_NAME-win-x64-source.zip"
+
+      - name: Zip
+        env:
+          BUILD_NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          zip -qr9 "vox-uxplay-$BUILD_NAME-win-x64.zip" "vox-uxplay-$BUILD_NAME-win-x64"
+          ls -la "vox-uxplay-$BUILD_NAME-win-x64-source.zip"
+          ls -la
+          du -sh "vox-uxplay-$BUILD_NAME-win-x64"
+
+      - name: Upload the artifact (no release)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vox-uxplay-${{ matrix.name }}-win-x64
+          path: dist/vox-uxplay-${{ matrix.name }}-win-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload the source zip (no release)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vox-uxplay-${{ matrix.name }}-source
+          path: dist/vox-uxplay-${{ matrix.name }}-win-x64-source.zip
+          if-no-files-found: error
+          retention-days: 30
+          # The archives are already compressed.
+          compression-level: 0
