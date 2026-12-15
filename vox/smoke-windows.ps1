@@ -6,8 +6,14 @@
 #        path D: -vs d3d11videosink -fs            log kept as ci-startup-d3d11.txt
 #        path C: -vrtp "config-interval=1 ! ..."   log kept as ci-startup-vrtp.txt
 #      An early exit, a pipeline parse failure, a missing element or any "*** ERROR:" line fails it.
+#   4. internal (lib/mdnsd) builds: with uxplay running, vox/mdns-check.py asks for it the way iOS
+#      and plain resolvers do and checks every answer (log kept as ci-mdns-check.txt).
 param([Parameter(Mandatory = $true)][string]$Root, [string]$Mdns = 'internal')
 $ErrorActionPreference = 'Stop'
+
+# Python runs the mDNS check. Find it before PATH is cleared below.
+$python = (Get-Command python -ErrorAction SilentlyContinue).Source
+$mdnsCheck = Join-Path $PSScriptRoot 'mdns-check.py'
 
 $bin = Join-Path $Root 'bin'
 $env:PATH = "$bin;$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
@@ -83,10 +89,35 @@ function Invoke-UxPlayRun([string]$Name, [string]$ArgLine) {
   return $problems
 }
 
+# Service discovery, internal builds: start uxplay as Vox Cast does, then let vox/mdns-check.py ask
+# for it (multicast browse, legacy query, known answer, AAAA) on this runner's own network adapter.
+function Invoke-MdnsCheck {
+  Write-Host '== mDNS check: vox/mdns-check.py against a running uxplay'
+  if (-not $python) { return @('python is not on this runner, so the mDNS check cannot run') }
+  $log = Join-Path $Root 'ci-mdns-check.txt'
+  $out = Join-Path $env:RUNNER_TEMP 'uxplay-mdns-stdout.txt'
+  $err = Join-Path $env:RUNNER_TEMP 'uxplay-mdns-stderr.txt'
+  $argLine = '-n VoxCI -nh -p -nofreeze -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=5000"'
+  $p = Start-Process -FilePath $uxplay -ArgumentList $argLine -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
+  Start-Sleep -Seconds 6
+  $check = & $python -I $mdnsCheck VoxCI 2>&1 | ForEach-Object { "$_" }
+  $code = $LASTEXITCODE
+  $exited = $p.HasExited
+  if (-not $exited) { Stop-Process -Id $p.Id -Force; Start-Sleep -Milliseconds 500 }
+  $lines = @("---- vox/mdns-check.py VoxCI (exit $code)") + $check + @('', "---- uxplay $argLine") + @(Get-Content $out) + @('---- stderr ----') + @(Get-Content $err)
+  Set-Content -Path $log -Value $lines
+  $lines | Write-Host
+  $problems = @()
+  if ($exited) { $problems += "uxplay exited by itself during the mDNS check (exit $($p.ExitCode))" }
+  if ($code -ne 0) { $problems += "vox/mdns-check.py failed (exit $code); see ci-mdns-check.txt" }
+  return $problems
+}
+
 if ($runUxplay) {
   $all = @()
   $all += Invoke-UxPlayRun 'd3d11' '-n VoxCI -nh -p -nofreeze -vs d3d11videosink -fs'
   $all += Invoke-UxPlayRun 'vrtp' '-n VoxCI -nh -p -nofreeze -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=5000"'
+  if ($Mdns -eq 'internal') { $all += Invoke-MdnsCheck }
   if ($all.Count -gt 0) { Write-Error ("uxplay startup failed:`n" + ($all -join "`n")) }
 }
 'smoke test passed' | Write-Host

@@ -10,6 +10,9 @@
  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  *  Lesser General Public License for more details.
+ *
+ *  Modified by Vox Audio Visual, 2026-12-15 (vox-uxplay): services carry
+ *  their instance label separately, so a name with a dot stays one label.
  */
 
 #ifndef MDNSD_H
@@ -18,6 +21,7 @@
 #include <stdint.h>
 
 #define MDNSD_MAX_NAME 256
+#define MDNSD_MAX_LABEL 63
 #define MDNSD_TXT_MAX 512
 #define MDNSD_TTL_SERVICE 4500
 
@@ -27,8 +31,9 @@ typedef struct {
 } mdnsd_txt_t;
 
 typedef struct {
-    char type[MDNSD_MAX_NAME];
-    char name[MDNSD_MAX_NAME];
+    char type[MDNSD_MAX_NAME];               /* e.g. "_airplay._tcp.local" */
+    char instance[MDNSD_MAX_LABEL + 1];      /* one DNS label; may contain dots */
+    char name[MDNSD_MAX_NAME];               /* instance.type, for logs only */
     unsigned short port;
     mdnsd_txt_t txt;
     int registered;

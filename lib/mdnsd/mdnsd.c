@@ -10,64 +10,322 @@
  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  *  Lesser General Public License for more details.
+ *
+ *  Modified by Vox Audio Visual, 2026-12-15 (vox-uxplay). iPhones did not
+ *  find a Windows receiver: its multicast answers never reached the LAN, so
+ *  only clients that asked for a unicast reply (QU) saw it. The responder now:
+ *  - joins 224.0.0.251 and ff02::fb on every usable interface (IPv4 and
+ *    IPv6, Windows included) and sends multicast out of each one explicitly;
+ *  - learns which interface a query came in on (IP_PKTINFO) and answers with
+ *    that interface's own A or AAAA record;
+ *  - answers QU questions by unicast to the querier (and by multicast when it
+ *    has not multicast the records for a quarter of their TTL), answers
+ *    queries sent to it by unicast by unicast, and answers legacy queries
+ *    (source port not 5353) per RFC 6762 section 6.7: same ID, the question
+ *    echoed, TTL 10 at most, no cache-flush bit;
+ *  - puts SRV, TXT and the address records in the additional section of a
+ *    PTR answer (RFC 6763 section 12), adds NSEC for records it does not
+ *    have, honours known answers and rate-limits multicast to once a second;
+ *  - compresses names, and splits an answer that does not fit one packet;
+ *  - announces at start (three times, 1 s and 2 s apart), when the
+ *    interfaces change (checked every 30 s), and every 20 minutes;
+ *  - logs its interfaces and any failed send on stdout ("mdnsd: ...").
+ *  UXPLAY_MDNS_IF (comma-separated interface names or IPv4 addresses) limits
+ *  the interfaces it uses.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542
+#endif
+
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#include "../compat.h"
 
 #ifndef WIN32
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <sys/uio.h>
 #endif
 
-#include "../compat.h"
 #include "mdnsd.h"
 
 #define MDNS_ADDR4 "224.0.0.251"
 #define MDNS_ADDR6 "ff02::fb"
 #define MDNS_PORT 5353
-#define MDNS_MAX_PACKET 1500
-#define MDNS_COMBINED_PACKET_MAX 1200
+#define MDNS_RECV_MAX 9000
+#define MDNS_SEND_MAX 1440
 #define MDNS_TTL_HOST 120
+#define MDNS_TTL_LEGACY 10
+#define MDNS_MAX_IFACES 16
+#define MDNS_MAX_LABELS 32
+#define MDNS_MAX_COMPRESS 128
+#define MDNS_RESCAN_MS 30000
+#define MDNS_REANNOUNCE_MS (20 * 60 * 1000)
+#define MDNS_RATE_LIMIT_MS 1000
+#define MDNS_ANNOUNCE_COUNT 3
 
 #define DNS_TYPE_A 1
-#define DNS_TYPE_AAAA 28
 #define DNS_TYPE_PTR 12
 #define DNS_TYPE_TXT 16
+#define DNS_TYPE_AAAA 28
 #define DNS_TYPE_SRV 33
+#define DNS_TYPE_NSEC 47
 #define DNS_TYPE_ANY 255
 #define DNS_CLASS_IN 1
+#define DNS_CLASS_ANY 255
 #define DNS_FLAG_RESPONSE 0x8000
 #define DNS_FLAG_AUTHORITATIVE 0x0400
+#define DNS_OPCODE_MASK 0x7800
 #define DNS_CACHE_FLUSH 0x8000
 #define DNS_UNICAST_RESPONSE 0x8000
 
-typedef struct {
-    unsigned char bytes[MDNS_MAX_PACKET];
-    size_t length;
-} mdns_packet_t;
+/* Records the responder owns. Bit n of a record set is record n. */
+enum {
+    REC_ENUM_AP,     /* _services._dns-sd._udp.local PTR _airplay._tcp.local */
+    REC_ENUM_RAOP,
+    REC_PTR_AP,      /* _airplay._tcp.local PTR <instance>._airplay._tcp.local */
+    REC_PTR_RAOP,
+    REC_SRV_AP,
+    REC_SRV_RAOP,
+    REC_TXT_AP,
+    REC_TXT_RAOP,
+    REC_NSEC_AP,     /* the instance has only SRV and TXT */
+    REC_NSEC_RAOP,
+    REC_A,
+    REC_AAAA,
+    REC_NSEC_HOST,   /* the host has only the address families listed */
+    REC_COUNT
+};
+#define REC_BIT(r) (1u << (r))
+
+/* Rate-limit groups: one per service, one for the host records. */
+enum { GROUP_AP, GROUP_RAOP, GROUP_HOST, GROUP_COUNT };
+
+enum { FAM4, FAM6 };
 
 typedef enum {
-    MDNS_FAMILY_IPV4,
-    MDNS_FAMILY_IPV6
-} mdns_family_t;
+    SEND_MULTICAST,
+    SEND_UNICAST,    /* a normal mDNS response sent to one address */
+    SEND_LEGACY      /* RFC 6762 6.7: ID and question echoed, TTL <= 10 */
+} mdns_send_mode_t;
+
+typedef struct {
+    int count;
+    unsigned char len[MDNS_MAX_LABELS];
+    char label[MDNS_MAX_LABELS][MDNSD_MAX_LABEL + 1];
+} mdns_name_t;
+
+typedef struct {
+    char name[128];
+    unsigned int index4;          /* IPv4 interface index (IP_PKTINFO) */
+    unsigned int index6;          /* IPv6 interface index (scope id) */
+    uint32_t ipv4;                /* network order; 0 when the interface has none */
+    uint32_t mask4;               /* network order */
+    unsigned char ipv6[16];       /* link-local address */
+    int has_ipv6;
+    int joined[2];
+    uint64_t last_multicast[2][GROUP_COUNT];
+    int send_error[2];            /* last send error logged, so it logs once */
+} mdns_iface_t;
+
+typedef struct {
+    unsigned char bytes[MDNS_SEND_MAX];
+    size_t length;
+    size_t compress[MDNS_MAX_COMPRESS];
+    int compress_count;
+} mdns_packet_t;
+
+typedef struct {
+    size_t length;
+    int compress_count;
+} mdns_mark_t;
 
 struct mdnsd_s {
-    char host_name[MDNSD_MAX_NAME];
+    char host_label[MDNSD_MAX_LABEL + 1];
+    mdns_name_t host;
+    mdns_name_t services_enum;
+
     mdnsd_service_t airplay;
     mdnsd_service_t raop;
+    mdns_name_t type_name[2];
+    mdns_name_t instance_name[2];
 
-    uint32_t ipv4_addr;
-    unsigned char ipv6_addr[16];
-    unsigned int ipv6_scope_id;
-    int sock_fd4;
-    int sock_fd6;
+    mdns_iface_t ifaces[MDNS_MAX_IFACES];
+    int iface_count;
+
+    int sock_fd[2];
     int running;
+    uint64_t next_rescan;
+    uint64_t next_announce;
+    uint64_t next_reannounce;
+    int announce_left;
+    int announce_interval;
+
     thread_handle_t thread;
     mutex_handle_t mutex;
+#ifdef WIN32
+    LPFN_WSARECVMSG wsa_recvmsg[2];
+#endif
 };
+
+/* ---------------------------------------------------------------- helpers */
+
+static void mdns_log(const char *format, ...)
+{
+    va_list args;
+    printf("mdnsd: ");
+    va_start(args, format);
+    vprintf(format, args);
+    va_end(args);
+    printf("\n");
+    fflush(stdout);
+}
+
+static uint64_t mdns_now_ms(void)
+{
+#ifdef WIN32
+    return (uint64_t) GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000u + (uint64_t) (ts.tv_nsec / 1000000);
+#endif
+}
+
+static int mdns_lower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+static int mdns_label_equal(const char *a, size_t alen, const char *b, size_t blen)
+{
+    if (alen != blen) {
+        return 0;
+    }
+    for (size_t i = 0; i < alen; i++) {
+        if (mdns_lower((unsigned char) a[i]) != mdns_lower((unsigned char) b[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int mdns_name_add_label(mdns_name_t *name, const char *label, size_t length)
+{
+    if (!length) {
+        return 0;
+    }
+    if (length > MDNSD_MAX_LABEL || name->count >= MDNS_MAX_LABELS) {
+        return -1;
+    }
+    memcpy(name->label[name->count], label, length);
+    name->label[name->count][length] = '\0';
+    name->len[name->count] = (unsigned char) length;
+    name->count++;
+    return 0;
+}
+
+/* first_label (one label, may hold dots) followed by a dotted name. */
+static int mdns_name_make(mdns_name_t *name, const char *first_label, const char *dotted)
+{
+    memset(name, 0, sizeof(*name));
+    if (first_label && mdns_name_add_label(name, first_label, strlen(first_label))) {
+        return -1;
+    }
+    while (dotted && *dotted) {
+        const char *dot = strchr(dotted, '.');
+        size_t length = dot ? (size_t) (dot - dotted) : strlen(dotted);
+        if (mdns_name_add_label(name, dotted, length)) {
+            return -1;
+        }
+        if (!dot) {
+            break;
+        }
+        dotted = dot + 1;
+    }
+    return 0;
+}
+
+static int mdns_name_equal(const mdns_name_t *a, const mdns_name_t *b)
+{
+    if (a->count != b->count || !a->count) {
+        return 0;
+    }
+    for (int i = 0; i < a->count; i++) {
+        if (!mdns_label_equal(a->label[i], a->len[i], b->label[i], b->len[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static uint16_t mdns_read_u16(const unsigned char *bytes)
+{
+    return (uint16_t) (((uint16_t) bytes[0] << 8) | bytes[1]);
+}
+
+static uint32_t mdns_read_u32(const unsigned char *bytes)
+{
+    return ((uint32_t) bytes[0] << 24) | ((uint32_t) bytes[1] << 16) |
+           ((uint32_t) bytes[2] << 8) | (uint32_t) bytes[3];
+}
+
+/* Read a (possibly compressed) name at *offset; *offset moves past it. */
+static int mdns_read_name(const unsigned char *packet, size_t packet_len,
+                          size_t *offset, mdns_name_t *name)
+{
+    size_t pos = *offset;
+    int jumped = 0;
+    int jumps = 0;
+    size_t total = 0;
+
+    memset(name, 0, sizeof(*name));
+    while (pos < packet_len) {
+        unsigned int length = packet[pos++];
+
+        if (length == 0) {
+            if (!jumped) {
+                *offset = pos;
+            }
+            return 0;
+        }
+        if ((length & 0xc0) == 0xc0) {
+            if (pos >= packet_len || ++jumps > 32) {
+                return -1;
+            }
+            unsigned int ptr = ((length & 0x3f) << 8) | packet[pos++];
+            if (!jumped) {
+                *offset = pos;
+            }
+            if (ptr >= packet_len) {
+                return -1;
+            }
+            pos = ptr;
+            jumped = 1;
+            continue;
+        }
+        if ((length & 0xc0) || pos + length > packet_len) {
+            return -1;
+        }
+        total += length + 1;
+        if (total > 255 || mdns_name_add_label(name, (const char *) packet + pos, length)) {
+            return -1;
+        }
+        pos += length;
+    }
+    return -1;
+}
+
+/* ---------------------------------------------------------------- packets */
 
 static int mdns_put_u8(mdns_packet_t *packet, unsigned int value)
 {
@@ -90,14 +348,10 @@ static int mdns_put_u16(mdns_packet_t *packet, unsigned int value)
 
 static int mdns_put_u32(mdns_packet_t *packet, uint32_t value)
 {
-    if (packet->length + 4 > sizeof(packet->bytes)) {
+    if (mdns_put_u16(packet, (value >> 16) & 0xffff)) {
         return -1;
     }
-    packet->bytes[packet->length++] = (unsigned char) ((value >> 24) & 0xff);
-    packet->bytes[packet->length++] = (unsigned char) ((value >> 16) & 0xff);
-    packet->bytes[packet->length++] = (unsigned char) ((value >> 8) & 0xff);
-    packet->bytes[packet->length++] = (unsigned char) (value & 0xff);
-    return 0;
+    return mdns_put_u16(packet, value & 0xffff);
 }
 
 static int mdns_put_bytes(mdns_packet_t *packet, const void *bytes, size_t length)
@@ -110,873 +364,1330 @@ static int mdns_put_bytes(mdns_packet_t *packet, const void *bytes, size_t lengt
     return 0;
 }
 
-static int mdns_put_name(mdns_packet_t *packet, const char *name)
+static void mdns_set_u16(mdns_packet_t *packet, size_t pos, unsigned int value)
 {
-    const char *label = name;
+    packet->bytes[pos] = (unsigned char) ((value >> 8) & 0xff);
+    packet->bytes[pos + 1] = (unsigned char) (value & 0xff);
+}
 
-    while (label && *label) {
-        const char *dot = strchr(label, '.');
-        size_t length = dot ? (size_t) (dot - label) : strlen(label);
+static mdns_mark_t mdns_mark(const mdns_packet_t *packet)
+{
+    mdns_mark_t mark;
+    mark.length = packet->length;
+    mark.compress_count = packet->compress_count;
+    return mark;
+}
 
-        if (length > 63 || mdns_put_u8(packet, (unsigned int) length)) {
-            return -1;
+static void mdns_rollback(mdns_packet_t *packet, mdns_mark_t mark)
+{
+    packet->length = mark.length;
+    packet->compress_count = mark.compress_count;
+}
+
+/* Does the name written at offset equal labels start..count-1 of name? */
+static int mdns_packet_name_matches(const mdns_packet_t *packet, size_t offset,
+                                    const mdns_name_t *name, int start)
+{
+    int i = start;
+    int jumps = 0;
+
+    while (offset < packet->length) {
+        unsigned int length = packet->bytes[offset];
+        if ((length & 0xc0) == 0xc0) {
+            if (offset + 1 >= packet->length || ++jumps > 32) {
+                return 0;
+            }
+            offset = ((length & 0x3f) << 8) | packet->bytes[offset + 1];
+            continue;
         }
-        if (mdns_put_bytes(packet, label, length)) {
-            return -1;
+        if (length == 0) {
+            return i == name->count;
         }
-        if (!dot) {
-            break;
+        if (i >= name->count || offset + 1 + length > packet->length ||
+            !mdns_label_equal((const char *) packet->bytes + offset + 1, length,
+                              name->label[i], name->len[i])) {
+            return 0;
         }
-        label = dot + 1;
+        offset += 1 + length;
+        i++;
     }
+    return 0;
+}
 
+static int mdns_put_name(mdns_packet_t *packet, const mdns_name_t *name, int compress)
+{
+    for (int i = 0; i < name->count; i++) {
+        if (compress) {
+            for (int k = 0; k < packet->compress_count; k++) {
+                if (mdns_packet_name_matches(packet, packet->compress[k], name, i)) {
+                    return mdns_put_u16(packet, 0xc000 | (unsigned int) packet->compress[k]);
+                }
+            }
+        }
+        size_t here = packet->length;
+        if (mdns_put_u8(packet, name->len[i]) ||
+            mdns_put_bytes(packet, name->label[i], name->len[i])) {
+            return -1;
+        }
+        if (compress && here < 0x3fff && packet->compress_count < MDNS_MAX_COMPRESS) {
+            packet->compress[packet->compress_count++] = here;
+        }
+    }
     return mdns_put_u8(packet, 0);
 }
 
-static int mdns_begin_rr(mdns_packet_t *packet, const char *name, unsigned int type,
-                         unsigned int cls, uint32_t ttl, size_t *rdlength_pos)
+static int mdns_begin_packet(mdns_packet_t *packet, uint16_t id,
+                             const unsigned char *questions, size_t questions_len,
+                             uint16_t qdcount)
 {
-    if (mdns_put_name(packet, name) ||
+    packet->length = 0;
+    packet->compress_count = 0;
+    if (mdns_put_u16(packet, id) ||
+        mdns_put_u16(packet, DNS_FLAG_RESPONSE | DNS_FLAG_AUTHORITATIVE) ||
+        mdns_put_u16(packet, questions ? qdcount : 0) ||
+        mdns_put_u16(packet, 0) ||
+        mdns_put_u16(packet, 0) ||
+        mdns_put_u16(packet, 0)) {
+        return -1;
+    }
+    /* The question section starts at offset 12 in both packets, so any
+     * compression pointers inside the copied questions stay valid. */
+    if (questions && mdns_put_bytes(packet, questions, questions_len)) {
+        return -1;
+    }
+    return 0;
+}
+
+/* --------------------------------------------------------------- records */
+
+typedef struct {
+    const mdns_iface_t *iface;
+    mdns_send_mode_t mode;
+    int goodbye;
+} mdns_record_ctx_t;
+
+static int mdns_service_slot(int rec)
+{
+    switch (rec) {
+    case REC_ENUM_AP: case REC_PTR_AP: case REC_SRV_AP: case REC_TXT_AP: case REC_NSEC_AP:
+        return 0;
+    case REC_ENUM_RAOP: case REC_PTR_RAOP: case REC_SRV_RAOP: case REC_TXT_RAOP: case REC_NSEC_RAOP:
+        return 1;
+    default:
+        return -1;
+    }
+}
+
+static int mdns_record_group(int rec)
+{
+    int slot = mdns_service_slot(rec);
+    return slot == 0 ? GROUP_AP : slot == 1 ? GROUP_RAOP : GROUP_HOST;
+}
+
+static const mdnsd_service_t *mdns_slot_service(const mdnsd_t *mdnsd, int slot)
+{
+    return slot == 0 ? &mdnsd->airplay : &mdnsd->raop;
+}
+
+static int mdns_record_available(const mdnsd_t *mdnsd, int rec, const mdns_iface_t *iface)
+{
+    int slot = mdns_service_slot(rec);
+    if (slot >= 0) {
+        return mdns_slot_service(mdnsd, slot)->registered;
+    }
+    switch (rec) {
+    case REC_A:
+        return iface && iface->ipv4;
+    case REC_AAAA:
+        return iface && iface->has_ipv6;
+    case REC_NSEC_HOST:
+        return iface != NULL;
+    default:
+        return 0;
+    }
+}
+
+static void mdns_bitmap_set(unsigned char *bitmap, unsigned int type)
+{
+    bitmap[type / 8] |= (unsigned char) (0x80 >> (type % 8));
+}
+
+static int mdns_put_record(const mdnsd_t *mdnsd, mdns_packet_t *packet, int rec,
+                           const mdns_record_ctx_t *ctx)
+{
+    int slot = mdns_service_slot(rec);
+    const mdnsd_service_t *service = slot >= 0 ? mdns_slot_service(mdnsd, slot) : NULL;
+    const mdns_name_t *owner;
+    unsigned int type;
+    uint32_t ttl;
+    int unique = 1;
+    size_t rdlength_pos;
+
+    switch (rec) {
+    case REC_ENUM_AP: case REC_ENUM_RAOP:
+        owner = &mdnsd->services_enum; type = DNS_TYPE_PTR; ttl = MDNSD_TTL_SERVICE; unique = 0;
+        break;
+    case REC_PTR_AP: case REC_PTR_RAOP:
+        owner = &mdnsd->type_name[slot]; type = DNS_TYPE_PTR; ttl = MDNSD_TTL_SERVICE; unique = 0;
+        break;
+    case REC_SRV_AP: case REC_SRV_RAOP:
+        owner = &mdnsd->instance_name[slot]; type = DNS_TYPE_SRV; ttl = MDNS_TTL_HOST;
+        break;
+    case REC_TXT_AP: case REC_TXT_RAOP:
+        owner = &mdnsd->instance_name[slot]; type = DNS_TYPE_TXT; ttl = MDNSD_TTL_SERVICE;
+        break;
+    case REC_NSEC_AP: case REC_NSEC_RAOP:
+        owner = &mdnsd->instance_name[slot]; type = DNS_TYPE_NSEC; ttl = MDNSD_TTL_SERVICE;
+        break;
+    case REC_A:
+        owner = &mdnsd->host; type = DNS_TYPE_A; ttl = MDNS_TTL_HOST;
+        break;
+    case REC_AAAA:
+        owner = &mdnsd->host; type = DNS_TYPE_AAAA; ttl = MDNS_TTL_HOST;
+        break;
+    case REC_NSEC_HOST:
+        owner = &mdnsd->host; type = DNS_TYPE_NSEC; ttl = MDNS_TTL_HOST;
+        break;
+    default:
+        return -1;
+    }
+
+    if (ctx->goodbye) {
+        ttl = 0;
+    } else if (ctx->mode == SEND_LEGACY && ttl > MDNS_TTL_LEGACY) {
+        ttl = MDNS_TTL_LEGACY;
+    }
+
+    if (mdns_put_name(packet, owner, 1) ||
         mdns_put_u16(packet, type) ||
-        mdns_put_u16(packet, cls) ||
+        mdns_put_u16(packet, DNS_CLASS_IN |
+                     ((unique && ctx->mode != SEND_LEGACY) ? DNS_CACHE_FLUSH : 0)) ||
         mdns_put_u32(packet, ttl)) {
         return -1;
     }
-    *rdlength_pos = packet->length;
-    return mdns_put_u16(packet, 0);
-}
-
-static void mdns_end_rr(mdns_packet_t *packet, size_t rdlength_pos)
-{
-    size_t rdlength = packet->length - rdlength_pos - 2;
-    packet->bytes[rdlength_pos] = (unsigned char) ((rdlength >> 8) & 0xff);
-    packet->bytes[rdlength_pos + 1] = (unsigned char) (rdlength & 0xff);
-}
-
-static int mdns_add_ptr(mdns_packet_t *packet, const char *name, const char *ptr,
-                        uint32_t ttl)
-{
-    size_t rdlength_pos;
-    if (mdns_begin_rr(packet, name, DNS_TYPE_PTR, DNS_CLASS_IN, ttl, &rdlength_pos) ||
-        mdns_put_name(packet, ptr)) {
+    rdlength_pos = packet->length;
+    if (mdns_put_u16(packet, 0)) {
         return -1;
     }
-    mdns_end_rr(packet, rdlength_pos);
-    return 0;
-}
 
-static int mdns_add_srv(mdns_packet_t *packet, const char *name, unsigned short port,
-                        const char *target, uint32_t ttl)
-{
-    size_t rdlength_pos;
-    if (mdns_begin_rr(packet, name, DNS_TYPE_SRV, DNS_CLASS_IN | DNS_CACHE_FLUSH,
-                      ttl, &rdlength_pos) ||
-        mdns_put_u16(packet, 0) ||
-        mdns_put_u16(packet, 0) ||
-        mdns_put_u16(packet, port) ||
-        mdns_put_name(packet, target)) {
-        return -1;
-    }
-    mdns_end_rr(packet, rdlength_pos);
-    return 0;
-}
-
-static int mdns_add_txt(mdns_packet_t *packet, const char *name, const mdnsd_txt_t *txt,
-                        uint32_t ttl)
-{
-    size_t rdlength_pos;
-    if (mdns_begin_rr(packet, name, DNS_TYPE_TXT, DNS_CLASS_IN | DNS_CACHE_FLUSH,
-                      ttl, &rdlength_pos) ||
-        mdns_put_bytes(packet, txt->bytes, (size_t) txt->length)) {
-        return -1;
-    }
-    mdns_end_rr(packet, rdlength_pos);
-    return 0;
-}
-
-static int mdns_add_a(mdns_packet_t *packet, const char *name, uint32_t addr,
-                      uint32_t ttl)
-{
-    size_t rdlength_pos;
-    if (!addr) {
-        return 0;
-    }
-    if (mdns_begin_rr(packet, name, DNS_TYPE_A, DNS_CLASS_IN | DNS_CACHE_FLUSH,
-                      ttl, &rdlength_pos) ||
-        mdns_put_bytes(packet, &addr, sizeof(addr))) {
-        return -1;
-    }
-    mdns_end_rr(packet, rdlength_pos);
-    return 0;
-}
-
-static int mdns_has_ipv6_addr(const unsigned char addr[16])
-{
-    static const unsigned char zero[16] = {0};
-    return memcmp(addr, zero, sizeof(zero)) != 0;
-}
-
-static int mdns_add_aaaa(mdns_packet_t *packet, const char *name,
-                         const unsigned char addr[16], uint32_t ttl)
-{
-    size_t rdlength_pos;
-
-    if (!mdns_has_ipv6_addr(addr)) {
-        return 0;
-    }
-    if (mdns_begin_rr(packet, name, DNS_TYPE_AAAA,
-                      DNS_CLASS_IN | DNS_CACHE_FLUSH, ttl, &rdlength_pos) ||
-        mdns_put_bytes(packet, addr, 16)) {
-        return -1;
-    }
-    mdns_end_rr(packet, rdlength_pos);
-    return 0;
-}
-
-static int mdns_add_host_records(mdnsd_t *mdnsd, mdns_packet_t *packet,
-                                 uint32_t ttl, unsigned int *answers,
-                                 mdns_family_t family)
-{
-    /*
-     * Treat the IPv4 and IPv6 sockets as logical mDNS interfaces. This keeps
-     * AirPlay clients from seeing cross-family host records in one response
-     * and opening two TCP connections for the same service.
-     */
-    if (family == MDNS_FAMILY_IPV4) {
-        if (mdns_add_a(packet, mdnsd->host_name, mdnsd->ipv4_addr, ttl)) {
+    switch (rec) {
+    case REC_ENUM_AP: case REC_ENUM_RAOP:
+        if (mdns_put_name(packet, &mdnsd->type_name[slot], 1)) return -1;
+        break;
+    case REC_PTR_AP: case REC_PTR_RAOP:
+        if (mdns_put_name(packet, &mdnsd->instance_name[slot], 1)) return -1;
+        break;
+    case REC_SRV_AP: case REC_SRV_RAOP:
+        if (mdns_put_u16(packet, 0) || mdns_put_u16(packet, 0) ||
+            mdns_put_u16(packet, service->port) ||
+            mdns_put_name(packet, &mdnsd->host, 1)) return -1;
+        break;
+    case REC_TXT_AP: case REC_TXT_RAOP:
+        if (service->txt.length > 0) {
+            if (mdns_put_bytes(packet, service->txt.bytes, (size_t) service->txt.length)) return -1;
+        } else if (mdns_put_u8(packet, 0)) {
             return -1;
         }
-        if (mdnsd->ipv4_addr) {
-            (*answers)++;
+        break;
+    case REC_NSEC_AP: case REC_NSEC_RAOP: {
+        unsigned char bitmap[5] = {0};
+        mdns_bitmap_set(bitmap, DNS_TYPE_TXT);
+        mdns_bitmap_set(bitmap, DNS_TYPE_SRV);
+        if (mdns_put_name(packet, owner, 0) || mdns_put_u8(packet, 0) ||
+            mdns_put_u8(packet, sizeof(bitmap)) ||
+            mdns_put_bytes(packet, bitmap, sizeof(bitmap))) return -1;
+        break;
+    }
+    case REC_A:
+        if (mdns_put_bytes(packet, &ctx->iface->ipv4, 4)) return -1;
+        break;
+    case REC_AAAA:
+        if (mdns_put_bytes(packet, ctx->iface->ipv6, 16)) return -1;
+        break;
+    case REC_NSEC_HOST: {
+        unsigned char bitmap[4] = {0};
+        size_t bitmap_len = 0;
+        if (ctx->iface->ipv4) {
+            mdns_bitmap_set(bitmap, DNS_TYPE_A);
+            bitmap_len = 1;
         }
+        if (ctx->iface->has_ipv6) {
+            mdns_bitmap_set(bitmap, DNS_TYPE_AAAA);
+            bitmap_len = 4;
+        }
+        if (mdns_put_name(packet, owner, 0) || mdns_put_u8(packet, 0) ||
+            mdns_put_u8(packet, (unsigned int) bitmap_len) ||
+            mdns_put_bytes(packet, bitmap, bitmap_len)) return -1;
+        break;
+    }
+    default:
+        return -1;
+    }
+
+    mdns_set_u16(packet, rdlength_pos, (unsigned int) (packet->length - rdlength_pos - 2));
+    return 0;
+}
+
+/* The address records (and an NSEC for a missing family) that go with a
+ * response on this interface and family. Each family carries its own
+ * address only: AirPlay clients that see both open two connections. */
+static unsigned int mdns_host_records(const mdns_iface_t *iface, int family)
+{
+    unsigned int set = 0;
+    if (!iface) {
+        return 0;
+    }
+    if (family == FAM4) {
+        if (iface->ipv4) set |= REC_BIT(REC_A);
+        if (!iface->has_ipv6) set |= REC_BIT(REC_NSEC_HOST);
     } else {
-        if (mdns_add_aaaa(packet, mdnsd->host_name, mdnsd->ipv6_addr, ttl)) {
-            return -1;
-        }
-        if (mdns_has_ipv6_addr(mdnsd->ipv6_addr)) {
-            (*answers)++;
-        }
+        if (iface->has_ipv6) set |= REC_BIT(REC_AAAA);
+        if (!iface->ipv4) set |= REC_BIT(REC_NSEC_HOST);
+    }
+    return set;
+}
+
+/* ----------------------------------------------------------------- sending */
+
+static const char *mdns_family_name(int family)
+{
+    return family == FAM4 ? "IPv4" : "IPv6";
+}
+
+static void mdns_send_packet(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
+                             mdns_send_mode_t mode, const struct sockaddr *to,
+                             socklen_t to_len, const mdns_packet_t *packet)
+{
+    int fd = mdnsd->sock_fd[family];
+    struct sockaddr_in addr4;
+    struct sockaddr_in6 addr6;
+    int ret;
+
+    if (fd == -1 || !packet->length) {
+        return;
     }
 
+    if (mode == SEND_MULTICAST) {
+        if (!iface) {
+            return;
+        }
+        if (family == FAM4) {
+            struct in_addr ifaddr;
+            ifaddr.s_addr = iface->ipv4;
+            setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *) &ifaddr, sizeof(ifaddr));
+            memset(&addr4, 0, sizeof(addr4));
+            addr4.sin_family = AF_INET;
+            addr4.sin_port = htons(MDNS_PORT);
+            inet_pton(AF_INET, MDNS_ADDR4, &addr4.sin_addr);
+            to = (const struct sockaddr *) &addr4;
+            to_len = sizeof(addr4);
+        } else {
+#ifdef WIN32
+            DWORD index = iface->index6;
+#else
+            unsigned int index = iface->index6;
+#endif
+            setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, (const char *) &index, sizeof(index));
+            memset(&addr6, 0, sizeof(addr6));
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_port = htons(MDNS_PORT);
+            addr6.sin6_scope_id = iface->index6;
+            inet_pton(AF_INET6, MDNS_ADDR6, &addr6.sin6_addr);
+            to = (const struct sockaddr *) &addr6;
+            to_len = sizeof(addr6);
+        }
+    }
+    if (!to) {
+        return;
+    }
+
+    ret = (int) sendto(fd, (const char *) packet->bytes, (int) packet->length, 0, to, to_len);
+    if (ret < 0) {
+        int error = SOCKET_GET_ERROR();
+        if (!iface || iface->send_error[family] != error) {
+            mdns_log("%s send on \"%s\" failed: error %d (%s)", mdns_family_name(family),
+                     iface ? iface->name : "?", error, SOCKET_ERROR_STRING(error));
+            if (iface) {
+                iface->send_error[family] = error;
+            }
+        }
+    } else if (iface && iface->send_error[family]) {
+        mdns_log("%s send on \"%s\" works again", mdns_family_name(family), iface->name);
+        iface->send_error[family] = 0;
+    }
+}
+
+/* Write the answers (and, in the last packet, the additional records) and
+ * send them, in as many packets as they need. */
+static void mdns_emit(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
+                      mdns_send_mode_t mode, const struct sockaddr *to, socklen_t to_len,
+                      unsigned int answers, unsigned int additional, int goodbye,
+                      uint16_t id, const unsigned char *questions, size_t questions_len,
+                      uint16_t qdcount)
+{
+    mdns_packet_t packet;
+    mdns_record_ctx_t ctx;
+    unsigned int ancount = 0;
+    unsigned int arcount = 0;
+    uint64_t now = mdns_now_ms();
+
+    ctx.iface = iface;
+    ctx.mode = mode;
+    ctx.goodbye = goodbye;
+
+    if (mode != SEND_LEGACY) {
+        questions = NULL;
+        questions_len = 0;
+        qdcount = 0;
+        id = 0;
+    }
+    additional &= ~answers;
+
+    if (mdns_begin_packet(&packet, id, questions, questions_len, qdcount)) {
+        return;
+    }
+
+    for (int rec = 0; rec < REC_COUNT; rec++) {
+        if (!(answers & REC_BIT(rec)) || !mdns_record_available(mdnsd, rec, iface)) {
+            continue;
+        }
+        mdns_mark_t mark = mdns_mark(&packet);
+        if (mdns_put_record(mdnsd, &packet, rec, &ctx)) {
+            mdns_rollback(&packet, mark);
+            if (!ancount) {
+                continue; /* too big for any packet on its own */
+            }
+            mdns_set_u16(&packet, 6, ancount);
+            mdns_send_packet(mdnsd, iface, family, mode, to, to_len, &packet);
+            ancount = 0;
+            if (mdns_begin_packet(&packet, id, questions, questions_len, qdcount)) {
+                return;
+            }
+            mark = mdns_mark(&packet);
+            if (mdns_put_record(mdnsd, &packet, rec, &ctx)) {
+                mdns_rollback(&packet, mark);
+                continue;
+            }
+        }
+        ancount++;
+        if (mode == SEND_MULTICAST && iface) {
+            iface->last_multicast[family][mdns_record_group(rec)] = now;
+        }
+    }
+    if (!ancount) {
+        return;
+    }
+
+    for (int rec = 0; rec < REC_COUNT; rec++) {
+        if (!(additional & REC_BIT(rec)) || !mdns_record_available(mdnsd, rec, iface)) {
+            continue;
+        }
+        mdns_mark_t mark = mdns_mark(&packet);
+        if (mdns_put_record(mdnsd, &packet, rec, &ctx)) {
+            mdns_rollback(&packet, mark);
+            continue;
+        }
+        arcount++;
+    }
+
+    mdns_set_u16(&packet, 6, ancount);
+    mdns_set_u16(&packet, 10, arcount);
+    mdns_send_packet(mdnsd, iface, family, mode, to, to_len, &packet);
+}
+
+static unsigned int mdns_all_service_records(const mdnsd_t *mdnsd)
+{
+    unsigned int set = 0;
+    if (mdnsd->airplay.registered) {
+        set |= REC_BIT(REC_ENUM_AP) | REC_BIT(REC_PTR_AP) | REC_BIT(REC_SRV_AP) | REC_BIT(REC_TXT_AP);
+    }
+    if (mdnsd->raop.registered) {
+        set |= REC_BIT(REC_ENUM_RAOP) | REC_BIT(REC_PTR_RAOP) | REC_BIT(REC_SRV_RAOP) | REC_BIT(REC_TXT_RAOP);
+    }
+    return set;
+}
+
+static void mdns_announce_all_locked(mdnsd_t *mdnsd)
+{
+    unsigned int services = mdns_all_service_records(mdnsd);
+    if (!services) {
+        return;
+    }
+    for (int i = 0; i < mdnsd->iface_count; i++) {
+        mdns_iface_t *iface = &mdnsd->ifaces[i];
+        for (int family = FAM4; family <= FAM6; family++) {
+            if (!iface->joined[family]) {
+                continue;
+            }
+            mdns_emit(mdnsd, iface, family, SEND_MULTICAST, NULL, 0,
+                      services | mdns_host_records(iface, family), 0, 0, 0, NULL, 0, 0);
+        }
+    }
+}
+
+static void mdns_schedule_announce_locked(mdnsd_t *mdnsd)
+{
+    uint64_t now = mdns_now_ms();
+    mdnsd->announce_left = MDNS_ANNOUNCE_COUNT;
+    mdnsd->announce_interval = 1000;
+    mdnsd->next_announce = now;
+    mdnsd->next_reannounce = now + MDNS_REANNOUNCE_MS;
+}
+
+/* -------------------------------------------------------------- interfaces */
+
+static int mdns_iface_allowed(const char *name, uint32_t ipv4)
+{
+    const char *filter = getenv("UXPLAY_MDNS_IF");
+    char addr[INET_ADDRSTRLEN] = "";
+    char token[128];
+
+    if (!filter || !*filter) {
+        return 1;
+    }
+    if (ipv4) {
+        struct in_addr in;
+        in.s_addr = ipv4;
+        inet_ntop(AF_INET, &in, addr, sizeof(addr));
+    }
+    while (*filter) {
+        size_t length = strcspn(filter, ",;");
+        size_t start = 0;
+        while (start < length && isspace((unsigned char) filter[start])) start++;
+        while (length > start && isspace((unsigned char) filter[length - 1])) length--;
+        if (length - start > 0 && length - start < sizeof(token)) {
+            memcpy(token, filter + start, length - start);
+            token[length - start] = '\0';
+            if (mdns_label_equal(token, strlen(token), name, strlen(name)) ||
+                (*addr && !strcmp(token, addr))) {
+                return 1;
+            }
+        }
+        filter += strcspn(filter, ",;");
+        if (*filter) {
+            filter++;
+        }
+    }
     return 0;
 }
 
-static uint16_t mdns_read_u16(const unsigned char *bytes)
+static int mdns_is_apipa(uint32_t addr)
 {
-    return (uint16_t) (((uint16_t) bytes[0] << 8) | bytes[1]);
+    return (ntohl(addr) & 0xffff0000u) == 0xa9fe0000u;
 }
 
-static int mdns_read_name(const unsigned char *packet, size_t packet_len,
-                          size_t *offset, char *name, size_t name_len)
+#ifdef WIN32
+static int mdns_wide_contains(const wchar_t *text, const wchar_t *part)
 {
-    size_t pos = *offset;
-    size_t out = 0;
-    int jumped = 0;
-    int jumps = 0;
+    return text && wcsstr(text, part) != NULL;
+}
 
-    while (pos < packet_len) {
-        unsigned int length = packet[pos++];
+static int mdns_scan_ifaces(mdns_iface_t *out, int max)
+{
+    ULONG buflen = 16384;
+    PIP_ADAPTER_ADDRESSES addresses = NULL;
+    ULONG ret = ERROR_BUFFER_OVERFLOW;
+    int count = 0;
 
-        if (length == 0) {
-            if (!jumped) {
-                *offset = pos;
-            }
-            if (out == 0) {
-                if (name_len < 2) {
-                    return -1;
-                }
-                name[out++] = '.';
-            }
-            name[out] = '\0';
+    for (int attempt = 0; attempt < 3 && ret == ERROR_BUFFER_OVERFLOW; attempt++) {
+        free(addresses);
+        addresses = (PIP_ADAPTER_ADDRESSES) malloc(buflen);
+        if (!addresses) {
             return 0;
         }
+        ret = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                                   GAA_FLAG_SKIP_DNS_SERVER, NULL, addresses, &buflen);
+    }
+    if (ret != NO_ERROR) {
+        free(addresses);
+        return 0;
+    }
 
-        if ((length & 0xc0) == 0xc0) {
-            unsigned int ptr;
-            if (pos >= packet_len || ++jumps > 16) {
-                return -1;
-            }
-            ptr = ((length & 0x3f) << 8) | packet[pos++];
-            if (ptr >= packet_len) {
-                return -1;
-            }
-            if (!jumped) {
-                *offset = pos;
-            }
-            pos = ptr;
-            jumped = 1;
+    for (PIP_ADAPTER_ADDRESSES a = addresses; a && count < max; a = a->Next) {
+        mdns_iface_t iface;
+
+        if (a->OperStatus != IfOperStatusUp ||
+            a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL ||
+            a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_PROP_VIRTUAL ||
+            (a->Flags & IP_ADAPTER_NO_MULTICAST)) {
+            continue;
+        }
+        /* Host-side virtual switches (Hyper-V, WSL, VirtualBox, VMware). A VM's
+         * own "Microsoft Hyper-V Network Adapter" is a real NIC and stays. */
+        if (mdns_wide_contains(a->Description, L"Hyper-V Virtual Ethernet") ||
+            mdns_wide_contains(a->Description, L"VirtualBox Host-Only") ||
+            mdns_wide_contains(a->Description, L"VMware Virtual Ethernet") ||
+            mdns_wide_contains(a->Description, L"WSL") ||
+            (a->FriendlyName && wcsncmp(a->FriendlyName, L"vEthernet", 9) == 0)) {
             continue;
         }
 
-        if ((length & 0xc0) || pos + length > packet_len) {
-            return -1;
+        memset(&iface, 0, sizeof(iface));
+        if (!a->FriendlyName ||
+            !WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, iface.name,
+                                 (int) sizeof(iface.name), NULL, NULL)) {
+            snprintf(iface.name, sizeof(iface.name), "if%lu", (unsigned long) a->IfIndex);
         }
-        if (out) {
-            if (out + 1 >= name_len) {
-                return -1;
+        iface.index4 = a->IfIndex;
+        iface.index6 = a->Ipv6IfIndex;
+
+        for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u; u = u->Next) {
+            struct sockaddr *sa = u->Address.lpSockaddr;
+            if (!sa) {
+                continue;
             }
-            name[out++] = '.';
-        }
-        if (out + length >= name_len) {
-            return -1;
-        }
-        memcpy(name + out, packet + pos, length);
-        out += length;
-        pos += length;
-    }
-
-    return -1;
-}
-
-static int mdns_name_equals(const char *left, const char *right)
-{
-    while (*left && *right) {
-        if (tolower((unsigned char) *left) != tolower((unsigned char) *right)) {
-            return 0;
-        }
-        left++;
-        right++;
-    }
-    return *left == '\0' && *right == '\0';
-}
-
-static int mdns_query_type_matches(uint16_t query_type, uint16_t record_type)
-{
-    return query_type == record_type || query_type == DNS_TYPE_ANY;
-}
-
-static uint32_t mdns_get_default_ipv4(void)
-{
-    uint32_t addr = 0;
-#ifdef _WIN32
-    ULONG buflen = 15000;
-    PIP_ADAPTER_ADDRESSES pAddresses = NULL;
-    DWORD dwRetVal = 0;
-
-    pAddresses = (IP_ADAPTER_ADDRESSES *) malloc(buflen);
-    if (!pAddresses) {
-        return 0;
-    }
-    dwRetVal = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, NULL, pAddresses, &buflen);
-    if (dwRetVal == ERROR_BUFFER_OVERFLOW) {
-        free(pAddresses);
-        pAddresses = (IP_ADAPTER_ADDRESSES *) malloc(buflen); 
-        if (!pAddresses) {
-            return 0;
-        }
-        dwRetVal = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS, NULL, pAddresses, &buflen);
-    }
-    
-    if (dwRetVal == NO_ERROR) {
-        PIP_ADAPTER_ADDRESSES pCurr = pAddresses;
-        while (pCurr) {
-            // Precise target filters to bypass the Hyper-V virtual adapter loopback capture
-            if (pCurr->OperStatus == IfOperStatusUp && 
-                pCurr->IfType != IF_TYPE_SOFTWARE_LOOPBACK &&
-                pCurr->FirstGatewayAddress != NULL && 
-                wcsstr(pCurr->Description, L"Hyper-V") == NULL &&
-                wcsstr(pCurr->Description, L"Virtual") == NULL &&
-                wcsstr(pCurr->Description, L"WSL") == NULL &&
-                wcsstr(pCurr->Description, L"vEthernet") == NULL) {
-                
-                if (pCurr->FirstUnicastAddress != NULL) {
-                    struct sockaddr_in *sockaddr_ipv4 = (struct sockaddr_in *)pCurr->FirstUnicastAddress->Address.lpSockaddr;
-                    addr = sockaddr_ipv4->sin_addr.s_addr;
-                    break; 
+            if (sa->sa_family == AF_INET) {
+                uint32_t addr = ((struct sockaddr_in *) sa)->sin_addr.s_addr;
+                if (!iface.ipv4 || (mdns_is_apipa(iface.ipv4) && !mdns_is_apipa(addr))) {
+                    unsigned int prefix = u->OnLinkPrefixLength;
+                    iface.ipv4 = addr;
+                    iface.mask4 = prefix ? htonl(prefix >= 32 ? 0xffffffffu : ~(0xffffffffu >> prefix)) : 0;
+                }
+            } else if (sa->sa_family == AF_INET6 && a->Ipv6IfIndex) {
+                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) sa;
+                if (!iface.has_ipv6 && IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) &&
+                    u->DadState == IpDadStatePreferred) {
+                    memcpy(iface.ipv6, &sin6->sin6_addr, 16);
+                    iface.has_ipv6 = 1;
                 }
             }
-            pCurr = pCurr->Next;
         }
+        if ((!iface.ipv4 && !iface.has_ipv6) || !mdns_iface_allowed(iface.name, iface.ipv4)) {
+            continue;
+        }
+        out[count++] = iface;
     }
-    free(pAddresses);
-#else    
-    int fd;
-    struct sockaddr_in remote;
-    struct sockaddr_in local;
-    socklen_t local_len = sizeof(local);
-
-    fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd == -1) {
-        return 0;
-    }
-
-    memset(&remote, 0, sizeof(remote));
-    remote.sin_family = AF_INET;
-    remote.sin_port = htons(MDNS_PORT);
-    inet_pton(AF_INET, MDNS_ADDR4, &remote.sin_addr);
-
-    if (connect(fd, (struct sockaddr *) &remote, sizeof(remote)) == 0 &&
-        getsockname(fd, (struct sockaddr *) &local, &local_len) == 0) {
-        addr = local.sin_addr.s_addr;
-    }
-
-    CLOSESOCKET(fd);
-#endif
-    //printf("local ipv4 address %d.%d.%d.%d\n",  (addr & 0xff), ((addr >> 8) & 0xff),
-    //       ((addr >> 16) & 0xff),((addr >> 24) & 0xff));
-    
-    return addr;
+    free(addresses);
+    return count;
 }
-
-static int mdns_get_default_ipv6(unsigned char addr[16], unsigned int *scope_id)
-{
-#ifdef WIN32
-    (void) addr;
-    (void) scope_id;
-    return 0;
 #else
+static int mdns_scan_ifaces(mdns_iface_t *out, int max)
+{
     struct ifaddrs *ifaddr = NULL;
-    struct ifaddrs *ifa;
-    int found = 0;
-
-    memset(addr, 0, 16);
-    *scope_id = 0;
+    int count = 0;
 
     if (getifaddrs(&ifaddr) == -1) {
         return 0;
     }
+    for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+        mdns_iface_t *iface = NULL;
 
-    for (ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
-        struct sockaddr_in6 *sin6;
-        unsigned char *bytes;
-
-        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6 ||
-            !(ifa->ifa_flags & IFF_UP) ||
-            !(ifa->ifa_flags & IFF_MULTICAST) ||
-            (ifa->ifa_flags & IFF_LOOPBACK)) {
+        if (!ifa->ifa_addr || !ifa->ifa_name ||
+            (ifa->ifa_addr->sa_family != AF_INET && ifa->ifa_addr->sa_family != AF_INET6) ||
+            !(ifa->ifa_flags & IFF_UP) || !(ifa->ifa_flags & IFF_MULTICAST) ||
+            (ifa->ifa_flags & IFF_LOOPBACK) || (ifa->ifa_flags & IFF_POINTOPOINT)) {
             continue;
         }
-
-        sin6 = (struct sockaddr_in6 *) ifa->ifa_addr;
-        bytes = sin6->sin6_addr.s6_addr;
-        if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) ||
-            IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
-            continue;
-        }
-
-        if (!found || IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
-            memcpy(addr, bytes, 16);
-            *scope_id = sin6->sin6_scope_id;
-            if (!*scope_id) {
-                *scope_id = if_nametoindex(ifa->ifa_name);
-            }
-            found = 1;
-            if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
+        for (int i = 0; i < count; i++) {
+            if (!strcmp(out[i].name, ifa->ifa_name)) {
+                iface = &out[i];
                 break;
             }
         }
-    }
-
-    freeifaddrs(ifaddr);
-    if (!*scope_id) {
-        memset(addr, 0, 16);
-        return 0;
-    }
-    return found;
-#endif
-}
-
-static int mdns_open_socket4(uint32_t iface_addr)
-{
-    int fd;
-    int one = 1;
-    unsigned char ttl = 255;
-    unsigned char loop = 1;
-    struct sockaddr_in addr;
-    struct ip_mreq mreq;
-
-    fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd == -1) {
-        return -SOCKET_GET_ERROR();
-    }
-
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof(one));
-#ifdef SO_REUSEPORT
-    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char *) &one, sizeof(one));
-#endif
-    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *) &ttl, sizeof(ttl));
-    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *) &loop, sizeof(loop));
-
-    if (iface_addr) {
-        struct in_addr iface;
-        iface.s_addr = iface_addr;
-        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *) &iface, sizeof(iface));
-    }
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(MDNS_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-
-    if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == -1) {
-        int error = SOCKET_GET_ERROR();
-        CLOSESOCKET(fd);
-        return -error;
-    }
-
-    memset(&mreq, 0, sizeof(mreq));
-    inet_pton(AF_INET, MDNS_ADDR4, &mreq.imr_multiaddr);
-    mreq.imr_interface.s_addr = iface_addr ? iface_addr : htonl(INADDR_ANY);
-    if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                   (const char *) &mreq, sizeof(mreq)) == -1) {
-        int error = SOCKET_GET_ERROR();
-        if (iface_addr) {
-            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-            if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                           (const char *) &mreq, sizeof(mreq)) == 0) {
-                return fd;
+        if (!iface) {
+            if (count >= max) {
+                continue;
+            }
+            iface = &out[count++];
+            memset(iface, 0, sizeof(*iface));
+            snprintf(iface->name, sizeof(iface->name), "%s", ifa->ifa_name);
+            iface->index4 = iface->index6 = if_nametoindex(ifa->ifa_name);
+        }
+        if (ifa->ifa_addr->sa_family == AF_INET) {
+            uint32_t addr = ((struct sockaddr_in *) ifa->ifa_addr)->sin_addr.s_addr;
+            if (!iface->ipv4 || (mdns_is_apipa(iface->ipv4) && !mdns_is_apipa(addr))) {
+                iface->ipv4 = addr;
+                iface->mask4 = ifa->ifa_netmask ?
+                    ((struct sockaddr_in *) ifa->ifa_netmask)->sin_addr.s_addr : 0;
+            }
+        } else {
+            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) ifa->ifa_addr;
+            if (!iface->has_ipv6 && IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
+                memcpy(iface->ipv6, &sin6->sin6_addr, 16);
+                iface->has_ipv6 = 1;
             }
         }
-        CLOSESOCKET(fd);
-        return -error;
     }
+    freeifaddrs(ifaddr);
 
-    return fd;
+    /* Drop the ones without an address and the ones UXPLAY_MDNS_IF leaves out. */
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        if ((out[i].ipv4 || out[i].has_ipv6) && out[i].index4 &&
+            mdns_iface_allowed(out[i].name, out[i].ipv4)) {
+            out[kept++] = out[i];
+        }
+    }
+    return kept;
+}
+#endif
+
+static int mdns_iface_lists_equal(const mdns_iface_t *a, int na, const mdns_iface_t *b, int nb)
+{
+    if (na != nb) {
+        return 0;
+    }
+    for (int i = 0; i < na; i++) {
+        if (strcmp(a[i].name, b[i].name) || a[i].index4 != b[i].index4 ||
+            a[i].index6 != b[i].index6 || a[i].ipv4 != b[i].ipv4 ||
+            a[i].has_ipv6 != b[i].has_ipv6 || memcmp(a[i].ipv6, b[i].ipv6, 16)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
-static int mdns_open_socket6(unsigned int scope_id)
+/* ----------------------------------------------------------------- sockets */
+
+static int mdns_open_socket(mdnsd_t *mdnsd, int family)
 {
     int fd;
     int one = 1;
-    int hops = 255;
-    unsigned int loop = 1;
-    struct sockaddr_in6 addr;
-    struct ipv6_mreq mreq;
+#ifdef WIN32
+    DWORD on = 1;
+    DWORD mttl = 255;
+    DWORD loop = 1;
+#else
+    int on = 1;
+    unsigned char mttl = 255;
+    unsigned char loop = 1;
+    unsigned int loop6 = 1;
+#endif
+    int ttl = 255;
 
-    if (!scope_id) {
-        return -1;
-    }
-
-    fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    fd = (int) socket(family == FAM4 ? AF_INET : AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
     if (fd == -1) {
         return -SOCKET_GET_ERROR();
     }
-
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof(one));
 #ifdef SO_REUSEPORT
     setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char *) &one, sizeof(one));
 #endif
-    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *) &one, sizeof(one));
-    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, (const char *) &hops, sizeof(hops));
-    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, (const char *) &loop, sizeof(loop));
-    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, (const char *) &scope_id, sizeof(scope_id));
 
-    memset(&addr, 0, sizeof(addr));
-    addr.sin6_family = AF_INET6;
-    addr.sin6_port = htons(MDNS_PORT);
-    addr.sin6_addr = in6addr_any;
-
-    if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == -1) {
-        int error = SOCKET_GET_ERROR();
-        CLOSESOCKET(fd);
-        return -error;
-    }
-
-    memset(&mreq, 0, sizeof(mreq));
-    inet_pton(AF_INET6, MDNS_ADDR6, &mreq.ipv6mr_multiaddr);
-    mreq.ipv6mr_interface = scope_id;
-    if (setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP,
-                   (const char *) &mreq, sizeof(mreq)) == -1) {
-        int error = SOCKET_GET_ERROR();
-        CLOSESOCKET(fd);
-        return -error;
-    }
-
-    return fd;
-}
-
-static int mdns_begin_response(mdns_packet_t *packet, size_t *count_pos)
-{
-    memset(packet, 0, sizeof(*packet));
-    if (mdns_put_u16(packet, 0) ||
-        mdns_put_u16(packet, DNS_FLAG_RESPONSE | DNS_FLAG_AUTHORITATIVE) ||
-        mdns_put_u16(packet, 0)) {
-        return -1;
-    }
-    *count_pos = packet->length;
-    return mdns_put_u16(packet, 0) ||
-           mdns_put_u16(packet, 0) ||
-           mdns_put_u16(packet, 0);
-}
-
-static void mdns_finish_response(mdns_packet_t *packet, size_t count_pos,
-                                 unsigned int answers)
-{
-    packet->bytes[count_pos] = (unsigned char) ((answers >> 8) & 0xff);
-    packet->bytes[count_pos + 1] = (unsigned char) (answers & 0xff);
-}
-
-static int mdns_add_service_records(mdns_packet_t *packet,
-                                    const mdnsd_service_t *service,
-                                    const char *host_name, uint32_t ttl)
-{
-    if (!service->registered) {
-        return 0;
-    }
-
-    return mdns_add_ptr(packet, "_services._dns-sd._udp.local", service->type, ttl) ||
-           mdns_add_ptr(packet, service->type, service->name, ttl) ||
-           mdns_add_srv(packet, service->name, service->port, host_name,
-                        ttl ? MDNS_TTL_HOST : 0) ||
-           mdns_add_txt(packet, service->name, &service->txt, ttl);
-}
-
-static int mdns_build_response(mdnsd_t *mdnsd, mdns_packet_t *packet,
-                               const mdnsd_service_t *service,
-                               int include_host, uint32_t ttl,
-                               mdns_family_t family)
-{
-    size_t count_pos;
-    unsigned int answers = 0;
-    size_t before;
-
-    if (mdns_begin_response(packet, &count_pos)) {
-        return -1;
-    }
-
-    if (service && service->registered) {
-        before = packet->length;
-        if (mdns_add_service_records(packet, service, mdnsd->host_name, ttl)) {
-            return -1;
-        }
-        if (packet->length != before) {
-            answers += 4;
-        }
-    }
-
-    if (include_host &&
-        mdns_add_host_records(mdnsd, packet, ttl ? MDNS_TTL_HOST : 0,
-                              &answers, family)) {
-        return -1;
-    }
-
-    mdns_finish_response(packet, count_pos, answers);
-    return answers ? 0 : -1;
-}
-
-static int mdns_build_combined_response(mdnsd_t *mdnsd, mdns_packet_t *packet,
-                                        int include_airplay, int include_raop,
-                                        int include_host, uint32_t ttl,
-                                        mdns_family_t family)
-{
-    size_t count_pos;
-    unsigned int answers = 0;
-    size_t before;
-
-    if (mdns_begin_response(packet, &count_pos)) {
-        return -1;
-    }
-
-    if (include_airplay && mdnsd->airplay.registered) {
-        before = packet->length;
-        if (mdns_add_service_records(packet, &mdnsd->airplay, mdnsd->host_name,
-                                     ttl)) {
-            return -1;
-        }
-        if (packet->length != before) {
-            answers += 4;
-        }
-    }
-
-    if (include_raop && mdnsd->raop.registered) {
-        before = packet->length;
-        if (mdns_add_service_records(packet, &mdnsd->raop, mdnsd->host_name,
-                                     ttl)) {
-            return -1;
-        }
-        if (packet->length != before) {
-            answers += 4;
-        }
-    }
-
-    if (include_host &&
-        mdns_add_host_records(mdnsd, packet, ttl ? MDNS_TTL_HOST : 0,
-                              &answers, family)) {
-        return -1;
-    }
-
-    if (!answers || packet->length > MDNS_COMBINED_PACKET_MAX) {
-        return -1;
-    }
-
-    mdns_finish_response(packet, count_pos, answers);
-    return 0;
-}
-
-static void mdns_send_packet4(mdnsd_t *mdnsd, const mdns_packet_t *packet,
-                              const struct sockaddr_in *to)
-{
-    struct sockaddr_in addr;
-
-    if (mdnsd->sock_fd4 == -1 || !packet->length) {
-        return;
-    }
-
-    if (to) {
-        addr = *to;
-    } else {
+    if (family == FAM4) {
+        struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_port = htons(MDNS_PORT);
-        inet_pton(AF_INET, MDNS_ADDR4, &addr.sin_addr);
-    }
-
-    sendto(mdnsd->sock_fd4, (const char *) packet->bytes, (int) packet->length, 0,
-           (struct sockaddr *) &addr, sizeof(addr));
-}
-
-static void mdns_send_packet6(mdnsd_t *mdnsd, const mdns_packet_t *packet,
-                              const struct sockaddr_in6 *to)
-{
-    struct sockaddr_in6 addr;
-
-    if (mdnsd->sock_fd6 == -1 || !packet->length) {
-        return;
-    }
-
-    if (to) {
-        addr = *to;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == -1) {
+            int error = SOCKET_GET_ERROR();
+            CLOSESOCKET(fd);
+            return -error;
+        }
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *) &mttl, sizeof(mttl));
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *) &loop, sizeof(loop));
+        setsockopt(fd, IPPROTO_IP, IP_TTL, (const char *) &ttl, sizeof(ttl));
+#ifdef IP_PKTINFO
+        setsockopt(fd, IPPROTO_IP, IP_PKTINFO, (const char *) &on, sizeof(on));
+#endif
     } else {
+        struct sockaddr_in6 addr;
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *) &one, sizeof(one));
         memset(&addr, 0, sizeof(addr));
         addr.sin6_family = AF_INET6;
         addr.sin6_port = htons(MDNS_PORT);
-        addr.sin6_scope_id = mdnsd->ipv6_scope_id;
-        inet_pton(AF_INET6, MDNS_ADDR6, &addr.sin6_addr);
+        addr.sin6_addr = in6addr_any;
+        if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == -1) {
+            int error = SOCKET_GET_ERROR();
+            CLOSESOCKET(fd);
+            return -error;
+        }
+        setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, (const char *) &ttl, sizeof(ttl));
+        setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, (const char *) &ttl, sizeof(ttl));
+#ifdef WIN32
+        setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, (const char *) &loop, sizeof(loop));
+        setsockopt(fd, IPPROTO_IPV6, IPV6_PKTINFO, (const char *) &on, sizeof(on));
+#else
+        setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, (const char *) &loop6, sizeof(loop6));
+#ifdef IPV6_RECVPKTINFO
+        setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, (const char *) &on, sizeof(on));
+#endif
+#endif
     }
 
-    sendto(mdnsd->sock_fd6, (const char *) packet->bytes, (int) packet->length, 0,
-           (struct sockaddr *) &addr, sizeof(addr));
+#ifdef WIN32
+    {
+        GUID guid = WSAID_WSARECVMSG;
+        DWORD bytes = 0;
+        mdnsd->wsa_recvmsg[family] = NULL;
+        if (WSAIoctl((SOCKET) fd, SIO_GET_EXTENSION_FUNCTION_POINTER, &guid, sizeof(guid),
+                     &mdnsd->wsa_recvmsg[family], sizeof(mdnsd->wsa_recvmsg[family]),
+                     &bytes, NULL, NULL) != 0) {
+            mdnsd->wsa_recvmsg[family] = NULL;
+        }
+    }
+#else
+    (void) mdnsd;
+#endif
+    return fd;
 }
 
-static void mdns_send_service_locked(mdnsd_t *mdnsd, const mdnsd_service_t *service,
-                                     int include_host, uint32_t ttl,
-                                     mdns_family_t family, const void *to)
+static int mdns_join(int fd, int family, const mdns_iface_t *iface)
 {
-    mdns_packet_t packet;
-
-    if (service->registered &&
-        !mdns_build_response(mdnsd, &packet, service, include_host, ttl,
-                             family)) {
-        if (family == MDNS_FAMILY_IPV4) {
-            mdns_send_packet4(mdnsd, &packet, (const struct sockaddr_in *) to);
-        } else {
-            mdns_send_packet6(mdnsd, &packet, (const struct sockaddr_in6 *) to);
+    if (family == FAM4) {
+        struct ip_mreq mreq;
+        memset(&mreq, 0, sizeof(mreq));
+        inet_pton(AF_INET, MDNS_ADDR4, &mreq.imr_multiaddr);
+        mreq.imr_interface.s_addr = iface->ipv4;
+        if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *) &mreq, sizeof(mreq)) == -1) {
+            return SOCKET_GET_ERROR();
+        }
+    } else {
+        struct ipv6_mreq mreq;
+        memset(&mreq, 0, sizeof(mreq));
+        inet_pton(AF_INET6, MDNS_ADDR6, &mreq.ipv6mr_multiaddr);
+        mreq.ipv6mr_interface = iface->index6;
+        if (setsockopt(fd, IPPROTO_IPV6, IPV6_JOIN_GROUP, (const char *) &mreq, sizeof(mreq)) == -1) {
+            return SOCKET_GET_ERROR();
         }
     }
-}
-
-static void mdns_send_response_locked(mdnsd_t *mdnsd, int include_airplay,
-                                      int include_raop, int include_host,
-                                      uint32_t ttl, mdns_family_t family,
-                                      const void *to)
-{
-    mdns_packet_t packet;
-
-    if (include_airplay && include_raop &&
-        mdnsd->airplay.registered && mdnsd->raop.registered &&
-        !mdns_build_combined_response(mdnsd, &packet, include_airplay,
-                                      include_raop, include_host, ttl,
-                                      family)) {
-        if (family == MDNS_FAMILY_IPV4) {
-            mdns_send_packet4(mdnsd, &packet, (const struct sockaddr_in *) to);
-        } else {
-            mdns_send_packet6(mdnsd, &packet, (const struct sockaddr_in6 *) to);
-        }
-        return;
-    }
-
-    if (include_airplay) {
-        mdns_send_service_locked(mdnsd, &mdnsd->airplay, include_host, ttl,
-                                 family, to);
-    }
-    if (include_raop) {
-        mdns_send_service_locked(mdnsd, &mdnsd->raop, include_host, ttl,
-                                 family, to);
-    }
-    if (include_host && !include_airplay && !include_raop &&
-        !mdns_build_response(mdnsd, &packet, NULL, 1, ttl, family)) {
-        if (family == MDNS_FAMILY_IPV4) {
-            mdns_send_packet4(mdnsd, &packet, (const struct sockaddr_in *) to);
-        } else {
-            mdns_send_packet6(mdnsd, &packet, (const struct sockaddr_in6 *) to);
-        }
-    }
-}
-
-static void mdns_announce_locked(mdnsd_t *mdnsd, uint32_t ttl)
-{
-    mdns_send_response_locked(mdnsd, 1, 1, 1, ttl, MDNS_FAMILY_IPV4, NULL);
-    mdns_send_response_locked(mdnsd, 1, 1, 1, ttl, MDNS_FAMILY_IPV6, NULL);
-}
-
-static int mdns_question_matches_service(const mdnsd_t *mdnsd, const char *name,
-                                         uint16_t type, int *airplay, int *raop,
-                                         int *host)
-{
-    if (mdns_name_equals(name, "_services._dns-sd._udp.local") &&
-        mdns_query_type_matches(type, DNS_TYPE_PTR)) {
-        if (mdnsd->airplay.registered) {
-            *airplay = 1;
-        }
-        if (mdnsd->raop.registered) {
-            *raop = 1;
-        }
-        return *airplay || *raop;
-    }
-
-    if (mdnsd->airplay.registered &&
-        ((mdns_name_equals(name, mdnsd->airplay.type) &&
-          mdns_query_type_matches(type, DNS_TYPE_PTR)) ||
-         (mdns_name_equals(name, mdnsd->airplay.name) &&
-          (mdns_query_type_matches(type, DNS_TYPE_TXT) ||
-           mdns_query_type_matches(type, DNS_TYPE_SRV))))) {
-        *airplay = 1;
-        *host = 1;
-        return 1;
-    }
-
-    if (mdnsd->raop.registered &&
-        ((mdns_name_equals(name, mdnsd->raop.type) &&
-          mdns_query_type_matches(type, DNS_TYPE_PTR)) ||
-         (mdns_name_equals(name, mdnsd->raop.name) &&
-          (mdns_query_type_matches(type, DNS_TYPE_TXT) ||
-           mdns_query_type_matches(type, DNS_TYPE_SRV))))) {
-        *raop = 1;
-        *host = 1;
-        return 1;
-    }
-
-    if (mdns_name_equals(name, mdnsd->host_name) &&
-        (mdns_query_type_matches(type, DNS_TYPE_A) ||
-         mdns_query_type_matches(type, DNS_TYPE_AAAA))) {
-        *host = 1;
-        return 1;
-    }
-
     return 0;
 }
 
-static void mdns_handle_query(mdnsd_t *mdnsd, const unsigned char *bytes,
-                              size_t length, mdns_family_t family,
-                              const void *from, int from_port)
+static void mdns_close_sockets_locked(mdnsd_t *mdnsd)
 {
-    uint16_t flags;
-    uint16_t qdcount;
+    for (int family = FAM4; family <= FAM6; family++) {
+        if (mdnsd->sock_fd[family] != -1) {
+            CLOSESOCKET(mdnsd->sock_fd[family]);
+            mdnsd->sock_fd[family] = -1;
+        }
+    }
+}
+
+/* Open both sockets and join the group on every interface. Returns 0 when the
+ * IPv4 or the IPv6 socket is open, else the negated socket error. */
+static int mdns_open_sockets_locked(mdnsd_t *mdnsd)
+{
+    int error = 0;
+
+    mdns_close_sockets_locked(mdnsd);
+    for (int family = FAM4; family <= FAM6; family++) {
+        int fd = mdns_open_socket(mdnsd, family);
+        if (fd < 0) {
+            if (family == FAM4) {
+                error = fd;
+            }
+            mdns_log("cannot open the %s socket on UDP port %d: error %d (%s)", mdns_family_name(family),
+                     MDNS_PORT, -fd, SOCKET_ERROR_STRING(-fd));
+            continue;
+        }
+        mdnsd->sock_fd[family] = fd;
+    }
+
+    for (int i = 0; i < mdnsd->iface_count; i++) {
+        mdns_iface_t *iface = &mdnsd->ifaces[i];
+        char addr4[INET_ADDRSTRLEN] = "-";
+        char addr6[INET6_ADDRSTRLEN] = "-";
+        const char *state[2] = { "no address", "no address" };
+        char state_buf[2][48];
+
+        for (int family = FAM4; family <= FAM6; family++) {
+            int has = family == FAM4 ? iface->ipv4 != 0 : iface->has_ipv6;
+            iface->joined[family] = 0;
+            iface->send_error[family] = 0;
+            if (!has) {
+                continue;
+            }
+            if (mdnsd->sock_fd[family] == -1) {
+                state[family] = "no socket";
+                continue;
+            }
+            int join_error = mdns_join(mdnsd->sock_fd[family], family, iface);
+            if (join_error) {
+                snprintf(state_buf[family], sizeof(state_buf[family]), "join failed, error %d", join_error);
+                state[family] = state_buf[family];
+            } else {
+                iface->joined[family] = 1;
+                state[family] = "joined";
+            }
+        }
+        if (iface->ipv4) {
+            struct in_addr in;
+            in.s_addr = iface->ipv4;
+            inet_ntop(AF_INET, &in, addr4, sizeof(addr4));
+        }
+        if (iface->has_ipv6) {
+            inet_ntop(AF_INET6, iface->ipv6, addr6, sizeof(addr6));
+        }
+        mdns_log("interface \"%s\" (index %u): IPv4 %s %s, IPv6 %s %s", iface->name, iface->index4,
+                 addr4, state[FAM4], addr6, state[FAM6]);
+    }
+    if (!mdnsd->iface_count) {
+        mdns_log("no usable network interface yet; checking again every %d s", MDNS_RESCAN_MS / 1000);
+    }
+
+    if (mdnsd->sock_fd[FAM4] == -1 && mdnsd->sock_fd[FAM6] == -1) {
+        return error ? error : -1;
+    }
+    return 0;
+}
+
+static void mdns_rescan_locked(mdnsd_t *mdnsd, int force)
+{
+    mdns_iface_t scanned[MDNS_MAX_IFACES];
+    int count = mdns_scan_ifaces(scanned, MDNS_MAX_IFACES);
+
+    if (!force && mdns_iface_lists_equal(scanned, count, mdnsd->ifaces, mdnsd->iface_count)) {
+        return;
+    }
+    if (!force) {
+        mdns_log("network interfaces changed");
+    }
+    memcpy(mdnsd->ifaces, scanned, sizeof(scanned[0]) * (size_t) count);
+    mdnsd->iface_count = count;
+    mdns_open_sockets_locked(mdnsd);
+    mdns_schedule_announce_locked(mdnsd);
+}
+
+/* ------------------------------------------------------------------- input */
+
+typedef struct {
+    struct sockaddr_storage from;
+    socklen_t from_len;
+    unsigned int ifindex;     /* 0: unknown */
+    int dst_known;
+    int dst_multicast;
+} mdns_recv_info_t;
+
+static int mdns_recv(mdnsd_t *mdnsd, int family, unsigned char *buffer, size_t buffer_len,
+                     mdns_recv_info_t *info)
+{
+    int fd = mdnsd->sock_fd[family];
+    memset(info, 0, sizeof(*info));
+    info->from_len = sizeof(info->from);
+
+#ifdef WIN32
+    if (mdnsd->wsa_recvmsg[family]) {
+        WSAMSG msg;
+        WSABUF buf;
+        DWORD received = 0;
+        union {
+            WSACMSGHDR align;
+            char bytes[256];
+        } control;
+
+        memset(&msg, 0, sizeof(msg));
+        buf.buf = (char *) buffer;
+        buf.len = (ULONG) buffer_len;
+        msg.name = (LPSOCKADDR) &info->from;
+        msg.namelen = info->from_len;
+        msg.lpBuffers = &buf;
+        msg.dwBufferCount = 1;
+        msg.Control.buf = control.bytes;
+        msg.Control.len = sizeof(control.bytes);
+        if (mdnsd->wsa_recvmsg[family]((SOCKET) fd, &msg, &received, NULL, NULL) != 0) {
+            return -1;
+        }
+        info->from_len = msg.namelen;
+        for (WSACMSGHDR *cmsg = WSA_CMSG_FIRSTHDR(&msg); cmsg; cmsg = WSA_CMSG_NXTHDR(&msg, cmsg)) {
+            if (family == FAM4 && cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO) {
+                IN_PKTINFO *pi = (IN_PKTINFO *) WSA_CMSG_DATA(cmsg);
+                info->ifindex = pi->ipi_ifindex;
+                info->dst_known = 1;
+                info->dst_multicast = (ntohl(pi->ipi_addr.s_addr) & 0xf0000000u) == 0xe0000000u;
+            } else if (family == FAM6 && cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
+                IN6_PKTINFO *pi = (IN6_PKTINFO *) WSA_CMSG_DATA(cmsg);
+                info->ifindex = pi->ipi6_ifindex;
+                info->dst_known = 1;
+                info->dst_multicast = pi->ipi6_addr.s6_addr[0] == 0xff;
+            }
+        }
+        return (int) received;
+    }
+    return (int) recvfrom(fd, (char *) buffer, (int) buffer_len, 0,
+                          (struct sockaddr *) &info->from, &info->from_len);
+#else
+    struct msghdr msg;
+    struct iovec iov;
+    union {
+        struct cmsghdr align;
+        char bytes[256];
+    } control;
+    ssize_t received;
+
+    memset(&msg, 0, sizeof(msg));
+    iov.iov_base = buffer;
+    iov.iov_len = buffer_len;
+    msg.msg_name = &info->from;
+    msg.msg_namelen = info->from_len;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.bytes;
+    msg.msg_controllen = sizeof(control.bytes);
+    received = recvmsg(fd, &msg, 0);
+    if (received < 0) {
+        return -1;
+    }
+    info->from_len = msg.msg_namelen;
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+#ifdef IP_PKTINFO
+        if (family == FAM4 && cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO) {
+            struct in_pktinfo pi;
+            memcpy(&pi, CMSG_DATA(cmsg), sizeof(pi));
+            info->ifindex = (unsigned int) pi.ipi_ifindex;
+            info->dst_known = 1;
+            info->dst_multicast = (ntohl(pi.ipi_addr.s_addr) & 0xf0000000u) == 0xe0000000u;
+        }
+#endif
+#ifdef IPV6_PKTINFO
+        if (family == FAM6 && cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
+            struct in6_pktinfo pi;
+            memcpy(&pi, CMSG_DATA(cmsg), sizeof(pi));
+            info->ifindex = (unsigned int) pi.ipi6_ifindex;
+            info->dst_known = 1;
+            info->dst_multicast = pi.ipi6_addr.s6_addr[0] == 0xff;
+        }
+#endif
+    }
+    return (int) received;
+#endif
+}
+
+/* The interface a packet came in on: by IP_PKTINFO, else by the sender's
+ * subnet (IPv4) or scope id (IPv6), else the only interface there is. */
+static mdns_iface_t *mdns_find_iface(mdnsd_t *mdnsd, int family, const mdns_recv_info_t *info)
+{
+    mdns_iface_t *only = NULL;
+    int candidates = 0;
+
+    for (int i = 0; i < mdnsd->iface_count; i++) {
+        mdns_iface_t *iface = &mdnsd->ifaces[i];
+        if (!iface->joined[family]) {
+            continue;
+        }
+        candidates++;
+        only = iface;
+        if (info->ifindex && info->ifindex == (family == FAM4 ? iface->index4 : iface->index6)) {
+            return iface;
+        }
+    }
+    /* An index we do not know (an interface left out, or loopback for a
+     * query from this host): match the sender's subnet, never "the only one". */
+    for (int i = 0; i < mdnsd->iface_count; i++) {
+        mdns_iface_t *iface = &mdnsd->ifaces[i];
+        if (!iface->joined[family]) {
+            continue;
+        }
+        if (family == FAM4) {
+            uint32_t src = ((const struct sockaddr_in *) &info->from)->sin_addr.s_addr;
+            if (iface->mask4 && (src & iface->mask4) == (iface->ipv4 & iface->mask4)) {
+                return iface;
+            }
+        } else {
+            const struct sockaddr_in6 *src = (const struct sockaddr_in6 *) &info->from;
+            if (src->sin6_scope_id && src->sin6_scope_id == iface->index6) {
+                return iface;
+            }
+        }
+    }
+    return (!info->ifindex && candidates == 1) ? only : NULL;
+}
+
+static unsigned short mdns_from_port(int family, const mdns_recv_info_t *info)
+{
+    if (family == FAM4) {
+        return ntohs(((const struct sockaddr_in *) &info->from)->sin_port);
+    }
+    return ntohs(((const struct sockaddr_in6 *) &info->from)->sin6_port);
+}
+
+static int mdns_type_matches(uint16_t qtype, uint16_t type)
+{
+    return qtype == type || qtype == DNS_TYPE_ANY;
+}
+
+static void mdns_answer_question(const mdnsd_t *mdnsd, const mdns_name_t *name, uint16_t qtype,
+                                 const mdns_iface_t *iface, int family,
+                                 unsigned int *answers, unsigned int *additional)
+{
+    const int enum_rec[2] = { REC_ENUM_AP, REC_ENUM_RAOP };
+    const int ptr_rec[2] = { REC_PTR_AP, REC_PTR_RAOP };
+    const int srv_rec[2] = { REC_SRV_AP, REC_SRV_RAOP };
+    const int txt_rec[2] = { REC_TXT_AP, REC_TXT_RAOP };
+    const int nsec_rec[2] = { REC_NSEC_AP, REC_NSEC_RAOP };
+
+    for (int slot = 0; slot < 2; slot++) {
+        if (!mdns_slot_service(mdnsd, slot)->registered) {
+            continue;
+        }
+        if (mdns_name_equal(name, &mdnsd->services_enum) && mdns_type_matches(qtype, DNS_TYPE_PTR)) {
+            *answers |= REC_BIT(enum_rec[slot]);
+        }
+        if (mdns_name_equal(name, &mdnsd->type_name[slot]) && mdns_type_matches(qtype, DNS_TYPE_PTR)) {
+            *answers |= REC_BIT(ptr_rec[slot]);
+            *additional |= REC_BIT(srv_rec[slot]) | REC_BIT(txt_rec[slot]) |
+                           mdns_host_records(iface, family);
+        }
+        if (mdns_name_equal(name, &mdnsd->instance_name[slot])) {
+            if (mdns_type_matches(qtype, DNS_TYPE_SRV)) {
+                *answers |= REC_BIT(srv_rec[slot]);
+                *additional |= mdns_host_records(iface, family);
+            }
+            if (mdns_type_matches(qtype, DNS_TYPE_TXT)) {
+                *answers |= REC_BIT(txt_rec[slot]);
+            }
+            if (qtype != DNS_TYPE_SRV && qtype != DNS_TYPE_TXT && qtype != DNS_TYPE_ANY) {
+                *answers |= REC_BIT(nsec_rec[slot]);
+            }
+        }
+    }
+
+    if (iface && mdns_name_equal(name, &mdnsd->host)) {
+        if (mdns_type_matches(qtype, DNS_TYPE_A) && iface->ipv4) {
+            *answers |= REC_BIT(REC_A);
+        }
+        if (mdns_type_matches(qtype, DNS_TYPE_AAAA) && iface->has_ipv6) {
+            *answers |= REC_BIT(REC_AAAA);
+        }
+        if ((qtype == DNS_TYPE_A && !iface->ipv4) || (qtype == DNS_TYPE_AAAA && !iface->has_ipv6) ||
+            (qtype != DNS_TYPE_A && qtype != DNS_TYPE_AAAA && qtype != DNS_TYPE_ANY)) {
+            *answers |= REC_BIT(REC_NSEC_HOST);
+        } else {
+            *additional |= mdns_host_records(iface, family);
+        }
+    }
+}
+
+/* Known-answer suppression (RFC 6762 7.1) for the shared PTR records. */
+static unsigned int mdns_known_answers(const mdnsd_t *mdnsd, const unsigned char *bytes,
+                                       size_t length, size_t offset, uint16_t ancount)
+{
+    unsigned int known = 0;
+
+    for (uint16_t i = 0; i < ancount; i++) {
+        mdns_name_t owner;
+        mdns_name_t target;
+        uint16_t type;
+        uint32_t ttl;
+        uint16_t rdlength;
+        size_t rdata;
+
+        if (mdns_read_name(bytes, length, &offset, &owner) || offset + 10 > length) {
+            break;
+        }
+        type = mdns_read_u16(bytes + offset);
+        ttl = mdns_read_u32(bytes + offset + 4);
+        rdlength = mdns_read_u16(bytes + offset + 8);
+        offset += 10;
+        rdata = offset;
+        if (offset + rdlength > length) {
+            break;
+        }
+        offset += rdlength;
+        if (type != DNS_TYPE_PTR || ttl < MDNSD_TTL_SERVICE / 2 ||
+            mdns_read_name(bytes, length, &rdata, &target)) {
+            continue;
+        }
+        for (int slot = 0; slot < 2; slot++) {
+            if (mdns_name_equal(&owner, &mdnsd->services_enum) &&
+                mdns_name_equal(&target, &mdnsd->type_name[slot])) {
+                known |= REC_BIT(slot == 0 ? REC_ENUM_AP : REC_ENUM_RAOP);
+            }
+            if (mdns_name_equal(&owner, &mdnsd->type_name[slot]) &&
+                mdns_name_equal(&target, &mdnsd->instance_name[slot])) {
+                known |= REC_BIT(slot == 0 ? REC_PTR_AP : REC_PTR_RAOP);
+            }
+        }
+    }
+    return known;
+}
+
+static void mdns_handle_packet(mdnsd_t *mdnsd, int family, const unsigned char *bytes,
+                               size_t length, const mdns_recv_info_t *info)
+{
+    uint16_t id, flags, qdcount, ancount;
     size_t offset = 12;
-    int include_airplay = 0;
-    int include_raop = 0;
-    int include_host = 0;
-    int unicast_reply = 0;
+    unsigned int answers = 0;
+    unsigned int additional = 0;
+    int any_qm = 0;
+    unsigned short from_port;
+    mdns_iface_t *iface;
+    uint64_t now;
 
     if (length < 12) {
         return;
     }
-
+    id = mdns_read_u16(bytes);
     flags = mdns_read_u16(bytes + 2);
-    if (flags & 0x8000) {
+    qdcount = mdns_read_u16(bytes + 4);
+    ancount = mdns_read_u16(bytes + 6);
+    if ((flags & DNS_FLAG_RESPONSE) || (flags & DNS_OPCODE_MASK) || !qdcount) {
         return;
     }
 
-    qdcount = mdns_read_u16(bytes + 4);
+    iface = mdns_find_iface(mdnsd, family, info);
+    if (!iface) {
+        return;
+    }
+    from_port = mdns_from_port(family, info);
 
-    MUTEX_LOCK(mdnsd->mutex);
     for (uint16_t i = 0; i < qdcount; i++) {
-        char name[MDNSD_MAX_NAME];
-        uint16_t type;
-        uint16_t cls;
+        mdns_name_t name;
+        uint16_t qtype, qclass;
+        unsigned int before = answers;
 
-        if (mdns_read_name(bytes, length, &offset, name, sizeof(name)) ||
-            offset + 4 > length) {
-            break;
+        if (mdns_read_name(bytes, length, &offset, &name) || offset + 4 > length) {
+            return;
         }
-        type = mdns_read_u16(bytes + offset);
-        cls = mdns_read_u16(bytes + offset + 2);
+        qtype = mdns_read_u16(bytes + offset);
+        qclass = mdns_read_u16(bytes + offset + 2);
         offset += 4;
-
-        if (cls & DNS_UNICAST_RESPONSE) {
-            unicast_reply = 1;
+        if ((qclass & 0x7fff) != DNS_CLASS_IN && (qclass & 0x7fff) != DNS_CLASS_ANY) {
+            continue;
         }
-        mdns_question_matches_service(mdnsd, name, type, &include_airplay,
-                                      &include_raop, &include_host);
-    }
-
-    if (include_airplay || include_raop || include_host) {
-        mdns_send_response_locked(mdnsd, include_airplay, include_raop,
-                                  include_host, MDNSD_TTL_SERVICE, family,
-                                  NULL);
-        if (from && (unicast_reply || from_port != htons(MDNS_PORT))) {
-            mdns_send_response_locked(mdnsd, include_airplay, include_raop,
-                                      include_host, MDNSD_TTL_SERVICE, family,
-                                      from);
+        mdns_answer_question(mdnsd, &name, qtype, iface, family, &answers, &additional);
+        if (answers != before && !(qclass & DNS_UNICAST_RESPONSE)) {
+            any_qm = 1;
         }
     }
-    MUTEX_UNLOCK(mdnsd->mutex);
+    if (!answers) {
+        return;
+    }
+
+    if (from_port != MDNS_PORT) {
+        /* Legacy unicast (RFC 6762 6.7): a plain DNS resolver. Answer it alone. */
+        mdns_emit(mdnsd, iface, family, SEND_LEGACY, (const struct sockaddr *) &info->from,
+                  info->from_len, answers, additional, 0, id, bytes + 12, offset - 12, qdcount);
+        return;
+    }
+
+    answers &= ~mdns_known_answers(mdnsd, bytes, length, offset, ancount);
+    if (!answers) {
+        return;
+    }
+
+    if (info->dst_known && !info->dst_multicast) {
+        /* A query sent to our own address (RFC 6762 5.5): answer by unicast. */
+        mdns_emit(mdnsd, iface, family, SEND_UNICAST, (const struct sockaddr *) &info->from,
+                  info->from_len, answers, additional, 0, 0, NULL, 0, 0);
+        return;
+    }
+
+    now = mdns_now_ms();
+    if (!any_qm) {
+        /* Every question asked for a unicast reply (QU, RFC 6762 5.4). */
+        unsigned int stale = 0;
+        mdns_emit(mdnsd, iface, family, SEND_UNICAST, (const struct sockaddr *) &info->from,
+                  info->from_len, answers, additional, 0, 0, NULL, 0, 0);
+        for (int rec = 0; rec < REC_COUNT; rec++) {
+            int group = mdns_record_group(rec);
+            uint64_t quarter = (group == GROUP_HOST ? MDNS_TTL_HOST : MDNSD_TTL_SERVICE) * 250u;
+            if ((answers & REC_BIT(rec)) && now - iface->last_multicast[family][group] > quarter) {
+                stale |= REC_BIT(rec);
+            }
+        }
+        if (!stale) {
+            return;
+        }
+        answers = stale;
+    } else {
+        /* Multicast, at most once a second per record group (RFC 6762 6). */
+        for (int rec = 0; rec < REC_COUNT; rec++) {
+            int group = mdns_record_group(rec);
+            if ((answers & REC_BIT(rec)) && iface->last_multicast[family][group] &&
+                now - iface->last_multicast[family][group] < MDNS_RATE_LIMIT_MS) {
+                answers &= ~REC_BIT(rec);
+            }
+        }
+        if (!answers) {
+            return;
+        }
+    }
+    mdns_emit(mdnsd, iface, family, SEND_MULTICAST, NULL, 0, answers, additional, 0, 0, NULL, 0, 0);
+}
+
+/* ------------------------------------------------------------------ thread */
+
+static void mdns_sleep_ms(unsigned int ms)
+{
+#ifdef WIN32
+    Sleep(ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long) (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
 }
 
 static THREAD_RETVAL mdns_thread(void *arg)
 {
     mdnsd_t *mdnsd = arg;
+    unsigned char buffer[MDNS_RECV_MAX];
 
     for (;;) {
         fd_set rfds;
         struct timeval tv;
-        int fd4;
-        int fd6;
+        int fds[2];
         int max_fd = -1;
-        int running;
         int ret;
+        uint64_t now;
 
         MUTEX_LOCK(mdnsd->mutex);
-        fd4 = mdnsd->sock_fd4;
-        fd6 = mdnsd->sock_fd6;
-        running = mdnsd->running;
-        MUTEX_UNLOCK(mdnsd->mutex);
-
-        if (!running || (fd4 == -1 && fd6 == -1)) {
+        if (!mdnsd->running) {
+            MUTEX_UNLOCK(mdnsd->mutex);
             break;
         }
-
-        FD_ZERO(&rfds);
-        if (fd4 != -1) {
-            FD_SET(fd4, &rfds);
-            max_fd = fd4;
+        now = mdns_now_ms();
+        if (now >= mdnsd->next_rescan) {
+            mdns_rescan_locked(mdnsd, 0);
+            mdnsd->next_rescan = now + MDNS_RESCAN_MS;
         }
-        if (fd6 != -1) {
-            FD_SET(fd6, &rfds);
-            if (fd6 > max_fd) {
-                max_fd = fd6;
+        if (now >= mdnsd->next_reannounce) {
+            mdns_schedule_announce_locked(mdnsd);
+            mdnsd->announce_left = 1;
+        }
+        if (mdnsd->announce_left > 0 && now >= mdnsd->next_announce) {
+            mdns_announce_all_locked(mdnsd);
+            mdnsd->announce_left--;
+            mdnsd->next_announce = now + (uint64_t) mdnsd->announce_interval;
+            mdnsd->announce_interval *= 2;
+        }
+        fds[FAM4] = mdnsd->sock_fd[FAM4];
+        fds[FAM6] = mdnsd->sock_fd[FAM6];
+        MUTEX_UNLOCK(mdnsd->mutex);
+
+        if (fds[FAM4] == -1 && fds[FAM6] == -1) {
+            mdns_sleep_ms(250);
+            continue;
+        }
+        FD_ZERO(&rfds);
+        for (int family = FAM4; family <= FAM6; family++) {
+            if (fds[family] != -1) {
+                FD_SET(fds[family], &rfds);
+                if (fds[family] > max_fd) {
+                    max_fd = fds[family];
+                }
             }
         }
         tv.tv_sec = 0;
         tv.tv_usec = 250000;
-
         ret = select(max_fd + 1, &rfds, NULL, NULL, &tv);
-        if (ret > 0 && fd4 != -1 && FD_ISSET(fd4, &rfds)) {
-            unsigned char buffer[MDNS_MAX_PACKET];
-            struct sockaddr_in from;
-            socklen_t from_len = sizeof(from);
-            int received = (int) recvfrom(fd4, (char *) buffer, sizeof(buffer), 0,
-                                          (struct sockaddr *) &from, &from_len);
-            if (received > 0) {
-                mdns_handle_query(mdnsd, buffer, (size_t) received,
-                                  MDNS_FAMILY_IPV4, &from, from.sin_port);
-            }
+        if (ret <= 0) {
+            continue;
         }
-        if (ret > 0 && fd6 != -1 && FD_ISSET(fd6, &rfds)) {
-            unsigned char buffer[MDNS_MAX_PACKET];
-            struct sockaddr_in6 from;
-            socklen_t from_len = sizeof(from);
-            int received = (int) recvfrom(fd6, (char *) buffer, sizeof(buffer), 0,
-                                          (struct sockaddr *) &from, &from_len);
-            if (received > 0) {
-                mdns_handle_query(mdnsd, buffer, (size_t) received,
-                                  MDNS_FAMILY_IPV6, &from, from.sin6_port);
+        for (int family = FAM4; family <= FAM6; family++) {
+            mdns_recv_info_t info;
+            int received;
+            if (fds[family] == -1 || !FD_ISSET(fds[family], &rfds)) {
+                continue;
             }
+            MUTEX_LOCK(mdnsd->mutex);
+            if (mdnsd->running && mdnsd->sock_fd[family] == fds[family]) {
+                received = mdns_recv(mdnsd, family, buffer, sizeof(buffer), &info);
+                if (received > 0) {
+                    mdns_handle_packet(mdnsd, family, buffer, (size_t) received, &info);
+                }
+            }
+            MUTEX_UNLOCK(mdnsd->mutex);
         }
     }
 
     return NULL;
 }
+
+/* -------------------------------------------------------------------- API */
 
 int mdnsd_txt_add(mdnsd_txt_t *txt, const char *key, const char *value)
 {
@@ -997,14 +1708,27 @@ int mdnsd_txt_add(mdnsd_txt_t *txt, const char *key, const char *value)
 mdnsd_t *mdnsd_init(const char *host_name)
 {
     mdnsd_t *mdnsd = calloc(1, sizeof(*mdnsd));
+    size_t length;
+
     if (!mdnsd) {
         return NULL;
     }
-
-    snprintf(mdnsd->host_name, sizeof(mdnsd->host_name), "%s",
-             host_name && *host_name ? host_name : "UxPlay.local");
-    mdnsd->sock_fd4 = -1;
-    mdnsd->sock_fd6 = -1;
+    if (!host_name || !*host_name) {
+        host_name = "UxPlay.local";
+    }
+    length = strcspn(host_name, ".");
+    if (length > MDNSD_MAX_LABEL) {
+        length = MDNSD_MAX_LABEL;
+    }
+    memcpy(mdnsd->host_label, host_name, length);
+    mdnsd->host_label[length] = '\0';
+    if (mdns_name_make(&mdnsd->host, mdnsd->host_label, "local") ||
+        mdns_name_make(&mdnsd->services_enum, NULL, "_services._dns-sd._udp.local")) {
+        free(mdnsd);
+        return NULL;
+    }
+    mdnsd->sock_fd[FAM4] = -1;
+    mdnsd->sock_fd[FAM6] = -1;
     MUTEX_CREATE(mdnsd->mutex);
     return mdnsd;
 }
@@ -1022,6 +1746,8 @@ void mdnsd_destroy(mdnsd_t *mdnsd)
 
 int mdnsd_start(mdnsd_t *mdnsd)
 {
+    int ret;
+
     if (!mdnsd) {
         return -1;
     }
@@ -1032,40 +1758,22 @@ int mdnsd_start(mdnsd_t *mdnsd)
         return 0;
     }
 
-    int error4 = 0;
-    int error6 = 0;
-
-    mdnsd->ipv4_addr = mdns_get_default_ipv4();
-    mdns_get_default_ipv6(mdnsd->ipv6_addr, &mdnsd->ipv6_scope_id);
-
-    mdnsd->sock_fd4 = mdns_open_socket4(mdnsd->ipv4_addr);
-    if (mdnsd->sock_fd4 < 0) {
-        error4 = mdnsd->sock_fd4;
-        mdnsd->sock_fd4 = -1;
-    }
-
-    mdnsd->sock_fd6 = mdns_open_socket6(mdnsd->ipv6_scope_id);
-    if (mdnsd->sock_fd6 < 0) {
-        error6 = mdnsd->sock_fd6;
-        mdnsd->sock_fd6 = -1;
-    }
-
-    if (mdnsd->sock_fd4 == -1 && mdnsd->sock_fd6 == -1) {
+    mdns_log("host name %s.local", mdnsd->host_label);
+    mdnsd->iface_count = mdns_scan_ifaces(mdnsd->ifaces, MDNS_MAX_IFACES);
+    ret = mdns_open_sockets_locked(mdnsd);
+    if (ret) {
+        mdns_close_sockets_locked(mdnsd);
         MUTEX_UNLOCK(mdnsd->mutex);
-        return error4 ? error4 : error6;
+        return ret;
     }
+    mdnsd->next_rescan = mdns_now_ms() + MDNS_RESCAN_MS;
+    mdns_schedule_announce_locked(mdnsd);
+    mdnsd->announce_left = 0; /* mdnsd_announce starts the burst */
 
     mdnsd->running = 1;
     THREAD_CREATE(mdnsd->thread, mdns_thread, mdnsd);
     if (!mdnsd->thread) {
-        if (mdnsd->sock_fd4 != -1) {
-            CLOSESOCKET(mdnsd->sock_fd4);
-            mdnsd->sock_fd4 = -1;
-        }
-        if (mdnsd->sock_fd6 != -1) {
-            CLOSESOCKET(mdnsd->sock_fd6);
-            mdnsd->sock_fd6 = -1;
-        }
+        mdns_close_sockets_locked(mdnsd);
         mdnsd->running = 0;
         MUTEX_UNLOCK(mdnsd->mutex);
         return -1;
@@ -1077,8 +1785,6 @@ int mdnsd_start(mdnsd_t *mdnsd)
 
 void mdnsd_stop(mdnsd_t *mdnsd)
 {
-    int fd4 = -1;
-    int fd6 = -1;
     thread_handle_t thread = 0;
 
     if (!mdnsd) {
@@ -1088,66 +1794,84 @@ void mdnsd_stop(mdnsd_t *mdnsd)
     MUTEX_LOCK(mdnsd->mutex);
     if (mdnsd->running) {
         mdnsd->running = 0;
-        fd4 = mdnsd->sock_fd4;
-        fd6 = mdnsd->sock_fd6;
         thread = mdnsd->thread;
-        mdnsd->sock_fd4 = -1;
-        mdnsd->sock_fd6 = -1;
         mdnsd->thread = 0;
     }
     MUTEX_UNLOCK(mdnsd->mutex);
 
-    if (fd4 != -1) {
-        CLOSESOCKET(fd4);
-    }
-    if (fd6 != -1) {
-        CLOSESOCKET(fd6);
-    }
     if (thread) {
         THREAD_JOIN(thread);
     }
+
+    MUTEX_LOCK(mdnsd->mutex);
+    mdns_close_sockets_locked(mdnsd);
+    MUTEX_UNLOCK(mdnsd->mutex);
 }
 
 void mdnsd_set_services(mdnsd_t *mdnsd, const mdnsd_service_t *airplay,
                         const mdnsd_service_t *raop)
 {
+    const mdnsd_service_t *services[2] = { airplay, raop };
+
     if (!mdnsd) {
         return;
     }
 
     MUTEX_LOCK(mdnsd->mutex);
-    if (airplay) {
-        mdnsd->airplay = *airplay;
-    } else {
-        memset(&mdnsd->airplay, 0, sizeof(mdnsd->airplay));
-    }
-    if (raop) {
-        mdnsd->raop = *raop;
-    } else {
-        memset(&mdnsd->raop, 0, sizeof(mdnsd->raop));
+    for (int slot = 0; slot < 2; slot++) {
+        mdnsd_service_t *dst = slot == 0 ? &mdnsd->airplay : &mdnsd->raop;
+        if (services[slot]) {
+            *dst = *services[slot];
+            if (mdns_name_make(&mdnsd->type_name[slot], NULL, dst->type) ||
+                mdns_name_make(&mdnsd->instance_name[slot], dst->instance, dst->type)) {
+                dst->registered = 0;
+            }
+        } else {
+            memset(dst, 0, sizeof(*dst));
+        }
     }
     MUTEX_UNLOCK(mdnsd->mutex);
 }
 
 void mdnsd_announce(mdnsd_t *mdnsd, uint32_t ttl)
 {
+    (void) ttl;
     if (!mdnsd) {
         return;
     }
 
     MUTEX_LOCK(mdnsd->mutex);
-    mdns_announce_locked(mdnsd, ttl);
+    mdns_schedule_announce_locked(mdnsd);
+    mdns_announce_all_locked(mdnsd);
+    mdnsd->announce_left = MDNS_ANNOUNCE_COUNT - 1;
+    mdnsd->next_announce = mdns_now_ms() + 1000;
+    mdnsd->announce_interval = 2000;
     MUTEX_UNLOCK(mdnsd->mutex);
 }
 
 void mdnsd_goodbye(mdnsd_t *mdnsd, const mdnsd_service_t *service)
 {
+    int slot;
+    unsigned int records;
+
     if (!mdnsd || !service) {
         return;
     }
 
     MUTEX_LOCK(mdnsd->mutex);
-    mdns_send_service_locked(mdnsd, service, 0, 0, MDNS_FAMILY_IPV4, NULL);
-    mdns_send_service_locked(mdnsd, service, 0, 0, MDNS_FAMILY_IPV6, NULL);
+    slot = !strcmp(service->type, mdnsd->raop.type) && strcmp(service->type, mdnsd->airplay.type) ? 1 : 0;
+    if (mdns_slot_service(mdnsd, slot)->registered) {
+        records = slot == 0 ?
+            REC_BIT(REC_PTR_AP) | REC_BIT(REC_SRV_AP) | REC_BIT(REC_TXT_AP) :
+            REC_BIT(REC_PTR_RAOP) | REC_BIT(REC_SRV_RAOP) | REC_BIT(REC_TXT_RAOP);
+        for (int i = 0; i < mdnsd->iface_count; i++) {
+            for (int family = FAM4; family <= FAM6; family++) {
+                if (mdnsd->ifaces[i].joined[family]) {
+                    mdns_emit(mdnsd, &mdnsd->ifaces[i], family, SEND_MULTICAST, NULL, 0,
+                              records, 0, 1, 0, NULL, 0, 0);
+                }
+            }
+        }
+    }
     MUTEX_UNLOCK(mdnsd->mutex);
 }
