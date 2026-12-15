@@ -3,7 +3,7 @@
  * vox-windows CI workflow compiles and runs it. It includes mdnsd.c to reach its static functions.
  *
  *   cc -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c -o mdnsd_test -lpthread        (POSIX)
- *   gcc -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c -o mdnsd_test.exe -lws2_32 -liphlpapi
+ *   gcc -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c lib/compat.c -o mdnsd_test.exe -lws2_32 -liphlpapi
  *
  * Covers: the on-link rule for unicast replies (RFC 6762 section 11), including a full legacy
  * query through mdns_handle_packet over loopback; the Windows adapter rules (VPN, host-side

@@ -155,7 +155,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -f lib/mdnsd/test/mdnsd_test.c ]; then echo "no lib/mdnsd/test at this ref"; exit 0; fi
-          gcc -Wall -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c -o mdnsd_test.exe -lws2_32 -liphlpapi
+          gcc -Wall -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c lib/compat.c -o mdnsd_test.exe -lws2_32 -liphlpapi
           ./mdnsd_test.exe
 
       - name: Bundle uxplay.exe with its runtime
