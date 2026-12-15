@@ -31,9 +31,11 @@ if ($runUxplay) {
 }
 
 Write-Host '== GStreamer elements (bundled plugins only)'
+# The hardware decoders (d3d11h264dec, d3d12h264dec) register only on a GPU with video decode, so
+# the CI runner (no GPU) cannot list them. On the box, `gst-inspect-1.0 d3d11h264dec` checks them.
 $elements = @(
   'queue', 'appsrc', 'decodebin', 'h264parse', 'h265parse', 'avdec_h264', 'avdec_h265', 'avdec_aac', 'avdec_alac',
-  'd3d11videosink', 'd3d11h264dec', 'd3d12videosink', 'videoconvert', 'videoscale', 'videoflip',
+  'd3d11videosink', 'd3d12videosink', 'videoconvert', 'videoscale', 'videoflip',
   'autovideosink', 'autoaudiosink', 'audioconvert', 'audioresample', 'volume', 'level',
   'wasapisink', 'wasapi2sink', 'directsoundsink', 'rtph264pay', 'rtph265pay', 'rtpL16pay', 'udpsink',
   'jpegdec', 'imagefreeze', 'textoverlay'
