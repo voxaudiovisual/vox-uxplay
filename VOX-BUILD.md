@@ -10,6 +10,7 @@ We carry no source changes; this fork adds only the build files listed below.
 | `.github/workflows/vox-windows.yml` | Windows CI build. Uploads an artifact zip. Never creates a release or a tag. |
 | `vox/bundle-windows.sh` | Copies `uxplay.exe`, its DLLs and the plugin set into a folder that runs without MSYS2. |
 | `vox/smoke-windows.ps1` | Tests that folder outside MSYS2 with a clean `PATH`. |
+| `vox/source-zip.sh` | Builds the corresponding source zip for that folder. |
 | `vox/dnssd.def` | Import definitions for Apple Bonjour's `dnssd.dll` (Bonjour builds only). |
 | `VOX-BUILD.md` | This file. |
 
@@ -25,7 +26,11 @@ A pull request that touches these files builds two variants:
 To build any other tag, branch or commit, run the workflow by hand (Actions, `vox-windows`,
 Run workflow) and pick `bonjour` or `internal`. `internal` needs UxPlay 1.74 or later.
 
-The artifact is `vox-uxplay-<name>-win-x64.zip`. CI keeps it for 30 days.
+Each build uploads two artifacts, and CI keeps both for 30 days:
+- `vox-uxplay-<name>-win-x64`: the binary zip.
+- `vox-uxplay-<name>-source`: its corresponding source zip (see "GPL notes").
+
+The two always ship together.
 
 ### Why Bonjour builds compile without the Bonjour SDK
 
@@ -62,6 +67,31 @@ packages CI uses.
    Use `bonjour` in place of `internal` for a Bonjour build.
 8. Test the bundle from PowerShell:
    `vox/smoke-windows.ps1 -Root dist/vox-uxplay-win-x64 -Mdns internal`.
+9. Make the source zip:
+   `bash vox/source-zip.sh . . dist/vox-uxplay-win-x64 dist/vox-uxplay-win-x64-source.zip`.
+
+## What CI checks
+
+- **Licenses.** `bundle-windows.sh` fails in two cases:
+  - A shipped file has no owning MSYS2 package.
+  - A shipped package has no license folder under `share/licenses/`. The check tries the package
+    name and its pacman `Base` name, each with and without the MinGW prefix, and the failure names
+    each package it missed.
+
+  A package that truly ships no license folder needs its license taken from its source archive.
+  Never skip it.
+- **Source.** `source-zip.sh` fails if any package's source archive is missing from the MSYS2
+  mirror.
+- **The real pipelines.** `smoke-windows.ps1` runs outside MSYS2 with a clean `PATH`:
+  - It starts `uxplay.exe` twice, for 8 s each, with Vox Cast's own arguments:
+    - path D: `-n VoxCI -nh -p -nofreeze -vs d3d11videosink -fs`
+    - path C: `-n VoxCI -nh -p -nofreeze -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=5000"`
+  - uxplay builds its pipelines at startup, so these runs prove the bundled plugins can build
+    them.
+  - Either run fails the build if uxplay exits by itself, if `Initialized server socket(s)`
+    never appears, or on `gst_parse_launch failed`, `no element` or any `*** ERROR:` line.
+  - A Bonjour build can't load `uxplay.exe` on the runner, which has no `dnssd.dll`. For that
+    build, only `gst-inspect` checks the plugins.
 
 ## What the zip holds
 
@@ -77,7 +107,8 @@ vox-uxplay-<name>-win-x64/
   SOURCE.txt                  the exact commit built and where the source is
   MANIFEST.txt                every shipped file with its MSYS2 package and version
   PLUGINS.txt                 the plugin list with the elements used from each
-  ci-startup-log.txt          uxplay's console output from an 8 s CI start (1.74 builds only)
+  ci-startup-d3d11.txt        uxplay's console output from the 8 s path D start in CI (1.74 builds only)
+  ci-startup-vrtp.txt         the same for the path C (-vrtp) start
 ```
 
 GStreamer finds its plugins and scanner relative to `bin/libgstreamer-1.0-0.dll`, so keep the
@@ -123,8 +154,7 @@ AirPlay audio (AAC-ELD and ALAC) has no other decoder in this set, so they stay.
 ## GPL notes
 
 - **UxPlay is GPLv3.** This fork stays public, and every binary we ship names the exact commit it
-  was built from (`SOURCE.txt`). The build scripts that make the binary are in this repository,
-  so the "Corresponding Source" (GPLv3 section 1) is complete here.
+  was built from (`SOURCE.txt`). The build scripts that make the binary are in this repository.
 - **Process boundary.** Vox Cast is a separate, proprietary program. It starts `uxplay.exe` as its
   own process and talks to it only through command-line arguments, console output and local UDP
   (the `-vrtp` video path). It does not link UxPlay or load it into its own process. The FSF
@@ -133,14 +163,20 @@ AirPlay audio (AAC-ELD and ALAC) has no other decoder in this set, so they stay.
   in UxPlay, and no shared library between them.
 - **Changes.** If Vox ever patches UxPlay, the patch goes in this fork, in the open, with a dated
   note of what changed (GPLv3 section 5a).
-- **Source offer.** Each Vox Cast release that ships this folder must also carry (or link, for as
-  long as the release is offered) the source of what is in it (GPLv3 section 6d):
-  - the commit of this fork named in `SOURCE.txt`;
-  - the MSYS2 source archives for the package versions in `MANIFEST.txt`, from
-    https://repo.msys2.org/mingw/sources/. The LGPL GStreamer libraries and FFmpeg need these.
-  Plan to mirror those archives beside the Vox Cast release, because MSYS2 does not keep old
-  versions forever. Whether Vox mirrors them or makes a written offer is a Vox decision. Until
-  it is made, nothing from this CI may ship to a box.
+- **Source ships with every binary (HAL ruling).** CI builds the corresponding source zip
+  `vox-uxplay-<name>-win-x64-source.zip` in the same run as the binary (GPLv3 section 6a and
+  LGPL). It holds:
+  - `uxplay-<commit>.tar.gz`, a `git archive` of the exact UxPlay commit built;
+  - `vox-build/`: the workflow, the `vox/` scripts, this file, and the Apple `dns_sd.h` for a
+    Bonjour build;
+  - `msys2/`: the MSYS2 source archive (`<pkgbase>-<version>.src.tar.zst` from
+    https://repo.msys2.org/mingw/sources/) of every package in `MANIFEST.txt`, at the exact
+    version shipped. The LGPL GStreamer libraries and FFmpeg are among them;
+  - `SOURCES.txt`, which indexes each package with its version, file and SHA-256.
+
+  `SOURCE.txt` in the binary zip names its source zip. A Vox Cast release that bundles the binary
+  carries the source zip beside it. MSYS2 doesn't keep old versions forever, so the copy we ship
+  is the one that counts.
 - **No warranty.** UxPlay comes with no warranty (GPLv3 sections 15 and 16). The licenses in
   `licenses/` travel with every copy.
 - **Apple Bonjour.** Vox does not ship `dnssd.dll` or the Bonjour installer. A Bonjour build needs

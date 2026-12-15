@@ -1,8 +1,8 @@
 # Vox build of UxPlay for Windows x64 (MSYS2 UCRT64, as UxPlay's README describes for Windows).
 #
-# Builds uxplay.exe and uploads a CI artifact zip: uxplay.exe, the DLLs it and its GStreamer
-# plugins load, a minimal GStreamer plugin set, gst-plugin-scanner and gst-inspect, the license
-# texts and a source note. ARTIFACT ONLY: this workflow never creates a release or a tag.
+# Builds uxplay.exe and uploads two CI artifacts: the binary zip (uxplay.exe, the DLLs it and its
+# GStreamer plugins load, a minimal GStreamer plugin set, gst-plugin-scanner and gst-inspect, the
+# license texts and a source note) and its corresponding source zip. ARTIFACT ONLY: this workflow never creates a release or a tag.
 # See VOX-BUILD.md for the layout, the plugin list and the GPL notes.
 #
 # Two builds by default:
@@ -152,7 +152,7 @@ jobs:
           MDNS: ${{ matrix.mdns }}
         run: |
           set -euo pipefail
-          bash vox-ci/vox/bundle-windows.sh src "dist/vox-uxplay-$BUILD_NAME-win-x64" "$BUILD_REF" "$MDNS"
+          bash vox-ci/vox/bundle-windows.sh src "dist/vox-uxplay-$BUILD_NAME-win-x64" "$BUILD_REF" "$MDNS" "$BUILD_NAME"
 
       - name: Smoke test outside MSYS2 (clean PATH, bundled plugins only)
         shell: pwsh
@@ -163,6 +163,13 @@ jobs:
           $root = Resolve-Path "dist/vox-uxplay-$env:BUILD_NAME-win-x64"
           & "vox-ci/vox/smoke-windows.ps1" -Root $root -Mdns $env:MDNS
 
+      - name: Corresponding source zip (every package in MANIFEST.txt, the UxPlay commit, the build scripts)
+        env:
+          BUILD_NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          bash vox-ci/vox/source-zip.sh src vox-ci "dist/vox-uxplay-$BUILD_NAME-win-x64" "dist/vox-uxplay-$BUILD_NAME-win-x64-source.zip"
+
       - name: Zip
         env:
           BUILD_NAME: ${{ matrix.name }}
@@ -170,6 +177,7 @@ jobs:
           set -euo pipefail
           cd dist
           zip -qr9 "vox-uxplay-$BUILD_NAME-win-x64.zip" "vox-uxplay-$BUILD_NAME-win-x64"
+          ls -la "vox-uxplay-$BUILD_NAME-win-x64-source.zip"
           ls -la
           du -sh "vox-uxplay-$BUILD_NAME-win-x64"
 
@@ -180,3 +188,13 @@ jobs:
           path: dist/vox-uxplay-${{ matrix.name }}-win-x64.zip
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload the source zip (no release)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vox-uxplay-${{ matrix.name }}-source
+          path: dist/vox-uxplay-${{ matrix.name }}-win-x64-source.zip
+          if-no-files-found: error
+          retention-days: 30
+          # The archives are already compressed.
+          compression-level: 0

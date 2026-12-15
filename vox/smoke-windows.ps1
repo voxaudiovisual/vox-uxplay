@@ -2,8 +2,10 @@
 # folder carries everything it needs (as on a Satellite box with no MSYS2).
 #   1. uxplay.exe -v runs and prints the version.
 #   2. gst-inspect-1.0 finds every element UxPlay uses, from the bundled plugins only.
-#   3. uxplay.exe starts and runs for a few seconds; its startup log is kept in the folder
-#      (ci-startup-log.txt). A GStreamer pipeline parse failure or a missing element fails the test.
+#   3. uxplay.exe starts with each video path Vox Cast uses and keeps running for 8 s:
+#        path D: -vs d3d11videosink -fs            log kept as ci-startup-d3d11.txt
+#        path C: -vrtp "config-interval=1 ! ..."   log kept as ci-startup-vrtp.txt
+#      An early exit, a pipeline parse failure, a missing element or any "*** ERROR:" line fails it.
 param([Parameter(Mandatory = $true)][string]$Root, [string]$Mdns = 'internal')
 $ErrorActionPreference = 'Stop'
 
@@ -51,22 +53,40 @@ if ($bad.Count -gt 0) {
 }
 "all $($elements.Count) elements found" | Write-Host
 
-if ($runUxplay) {
-  Write-Host '== uxplay startup (8 s)'
-  $log = Join-Path $Root 'ci-startup-log.txt'
-  $err = Join-Path $env:RUNNER_TEMP 'uxplay-stderr.txt'
-  # The planned Vox Cast arguments: pinned name, legacy pinned ports (-p: TCP 7000,7001,7100; UDP 6000,6001,7011). No -nohold.
-  # No -d: on Windows uxplay leaves stdout unbuffered only without -d (uxplay.cpp main, setbuf(stdout, NULL)), and a pipe reader needs that.
-  $p = Start-Process -FilePath $uxplay -ArgumentList @('-n', 'VoxCI', '-nh', '-p') `
-    -RedirectStandardOutput $log -RedirectStandardError $err -NoNewWindow -PassThru
+# uxplay builds its GStreamer pipelines at startup (renderers/video_renderer.c video_renderer_init
+# runs gst_parse_launch for the h264, h265 and jpeg pipelines), so an 8 s run with each video path
+# proves the bundled plugins can build the exact pipelines Vox Cast asks for.
+# The arguments are Vox Cast's own (vox-cast src/main/receivers/airplay/uxplayArgs.ts): the pinned
+# name, the legacy pinned ports (-p), -nofreeze, and no -nohold. No -d: on Windows uxplay leaves
+# stdout unbuffered only without -d (uxplay.cpp main, setbuf(stdout, NULL)).
+function Invoke-UxPlayRun([string]$Name, [string]$ArgLine) {
+  Write-Host "== uxplay startup, $Name (8 s): uxplay $ArgLine"
+  $log = Join-Path $Root "ci-startup-$Name.txt"
+  $err = Join-Path $env:RUNNER_TEMP "uxplay-stderr-$Name.txt"
+  # One argument string, so the -vrtp pipeline stays one quoted argument.
+  $p = Start-Process -FilePath $uxplay -ArgumentList $ArgLine -RedirectStandardOutput $log -RedirectStandardError $err -NoNewWindow -PassThru
   Start-Sleep -Seconds 8
   $exited = $p.HasExited
-  if (-not $exited) { Stop-Process -Id $p.Id -Force }
-  Add-Content -Path $log -Value "`n---- stderr ----"
+  if (-not $exited) { Stop-Process -Id $p.Id -Force; Start-Sleep -Milliseconds 500 }
+  Add-Content -Path $log -Value "`n---- uxplay $ArgLine"
+  Add-Content -Path $log -Value "---- stderr ----"
   Get-Content $err | Add-Content -Path $log
   Get-Content $log | Write-Host
   $text = Get-Content $log -Raw
-  if ($text -match 'gst_parse_launch failed' -or $text -match 'no element') { Write-Error 'a GStreamer pipeline failed to build' }
-  if ($exited) { Write-Warning "uxplay exited by itself within 8 s (exit $($p.ExitCode)); see the log above" }
+  $problems = @()
+  if ($exited) { $problems += "uxplay exited by itself within 8 s (exit $($p.ExitCode))" }
+  if ($text -match 'gst_parse_launch failed') { $problems += 'a GStreamer pipeline failed to build (gst_parse_launch failed)' }
+  if ($text -match 'no element') { $problems += 'a GStreamer element is missing (no element)' }
+  $errLines = @(($text -split "`r?`n") | Where-Object { $_.StartsWith('*** ERROR:') })
+  if ($errLines.Count -gt 0) { $problems += "uxplay printed errors: $($errLines -join ' | ')" }
+  if ($text -notmatch 'Initialized server socket\(s\)') { $problems += 'uxplay never printed "Initialized server socket(s)"' }
+  return $problems
+}
+
+if ($runUxplay) {
+  $all = @()
+  $all += Invoke-UxPlayRun 'd3d11' '-n VoxCI -nh -p -nofreeze -vs d3d11videosink -fs'
+  $all += Invoke-UxPlayRun 'vrtp' '-n VoxCI -nh -p -nofreeze -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=5000"'
+  if ($all.Count -gt 0) { Write-Error ("uxplay startup failed:`n" + ($all -join "`n")) }
 }
 'smoke test passed' | Write-Host

@@ -19,6 +19,8 @@ SRC=$1
 OUT=$2
 REF=$3
 MDNS=$4
+# The build name (for example 1.74-dev-mdnsd), used to name the matching source zip.
+NAME=${5:-$(basename "$OUT" | sed -e 's/^vox-uxplay-//' -e 's/-win-x64$//')}
 PREFIX=${MINGW_PREFIX:-/ucrt64}
 PLUGDIR="$PREFIX/lib/gstreamer-1.0"
 
@@ -118,16 +120,37 @@ if [ "$missing" = 1 ]; then exit 1; fi
   echo "bin/uxplay.exe  vox-uxplay  $REF"
 } > "$OUT/MANIFEST.txt"
 
-# License texts of every package shipped (MSYS2 installs them under share/licenses/<pkgbase>).
-for pkg in $(awk 'NR>1 && $2!="unknown" && $2!="vox-uxplay" {print $2}' "$OUT/MANIFEST.txt" | sort -u); do
-  base=${pkg#mingw-w64-ucrt-x86_64-}
-  for d in "$PREFIX/share/licenses/$base" "$PREFIX/share/licenses/$pkg"; do
-    if [ -d "$d" ]; then
-      mkdir -p "$OUT/licenses/$base"
-      cp -r "$d"/. "$OUT/licenses/$base/"
+# License texts of every package shipped. MSYS2 installs them under share/licenses/, named by the
+# package name or its pkgbase, with or without the mingw-w64-ucrt-x86_64- / mingw-w64- prefix.
+# A shipped file with no owning package, or a package with no license folder, fails the bundle:
+# we never ship a binary without its license.
+if awk 'NR>1 && $2=="unknown"' "$OUT/MANIFEST.txt" | grep -q .; then
+  echo "files with no owning MSYS2 package (no license can be found for them):" >&2
+  awk 'NR>1 && $2=="unknown" {print "  " $1}' "$OUT/MANIFEST.txt" >&2
+  exit 1
+fi
+nolicense=()
+for pkg in $(awk 'NR>1 && $2!="vox-uxplay" {print $2}' "$OUT/MANIFEST.txt" | sort -u); do
+  base=$(pacman -Qi "$pkg" | awk -F': *' '/^Base /{print $2; exit}')
+  found=""
+  for name in "${pkg#mingw-w64-ucrt-x86_64-}" "$pkg" "${base#mingw-w64-}" "$base"; do
+    [ -n "$name" ] || continue
+    d="$PREFIX/share/licenses/$name"
+    if [ -d "$d" ] && [ -n "$(ls -A "$d")" ]; then
+      dest="$OUT/licenses/${pkg#mingw-w64-ucrt-x86_64-}"
+      mkdir -p "$dest"
+      cp -r "$d"/. "$dest/"
+      found=$d
+      break
     fi
   done
+  if [ -z "$found" ]; then nolicense+=("$pkg (base ${base:-?})"); fi
 done
+if [ "${#nolicense[@]}" -gt 0 ]; then
+  echo "shipped packages with no license folder under $PREFIX/share/licenses:" >&2
+  printf '  %s\n' "${nolicense[@]}" >&2
+  exit 1
+fi
 cp "$SRC/LICENSE" "$OUT/LICENSE.UxPlay.txt"
 
 COMMIT=$(git -C "$SRC" rev-parse HEAD)
@@ -149,10 +172,10 @@ licenses/ holds each package's license texts. Their source is at
 https://github.com/msys2/MINGW-packages (build recipes) and https://repo.msys2.org/mingw/sources/
 (source archives, by package and version).
 
-Corresponding source: uxplay.exe is built from the commit above, in the public repository above.
-The MSYS2 packages' source archives for the exact versions in MANIFEST.txt are mirrored with each
-Vox release that ships this folder (see VOX-BUILD.md, "GPL notes"; the mirror is a release step,
-not part of this CI artifact).
+Corresponding source: every copy of this folder ships with its source zip,
+vox-uxplay-${NAME}-win-x64-source.zip, made by the same CI run. It holds the exact UxPlay commit
+above, the Vox build scripts and workflow, and the MSYS2 source archive of every package in
+MANIFEST.txt at the exact version shipped (SOURCES.txt indexes them with SHA-256).
 EOF
 
 echo "bundled $OUT:"
