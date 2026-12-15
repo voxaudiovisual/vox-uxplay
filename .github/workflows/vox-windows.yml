@@ -143,11 +143,26 @@ jobs:
           # UxPlay >= 1.74 defaults to its own mdnsd on Windows; -DUSE_DNS_SD=1 selects Bonjour.
           # v1.73.x has only the dns_sd path and ignores the flag.
           if [ "$MDNS" = "bonjour" ]; then extra+=(-DUSE_DNS_SD=1); fi
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "${extra[@]}"
+          # Portable CPU baseline. UxPlay's lib/CMakeLists.txt adds -O3 -march=native unless
+          # NO_MARCH_NATIVE is set, which builds for the runner's CPU: 13c7b87-1 carried AVX-512 and
+          # crash-looped on SAT-0003 (0xC000001D). x86-64-v2 (SSE4.2, POPCNT) runs on any CPU
+          # Windows 11 24H2 supports. The CPU baseline step below checks the result.
+          cpu="-march=x86-64-v2 -mtune=generic"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNO_MARCH_NATIVE=ON \
+            "-DCMAKE_C_FLAGS=$cpu" "-DCMAKE_CXX_FLAGS=$cpu" "${extra[@]}"
+          if grep -q 'march=native' build/build.ninja; then
+            echo "::error::-march=native is still in build/build.ninja"; exit 1
+          fi
 
       - name: Build
         working-directory: src
         run: ninja -C build
+
+      - name: CPU baseline (no AVX, AVX2 or AVX-512 in uxplay.exe or any DLL we build)
+        run: |
+          set -euo pipefail
+          mapfile -t own < <(find src/build -iname '*.dll' | sort)
+          bash vox-ci/vox/check-cpu-baseline.sh src/build/uxplay.exe "${own[@]}"
 
       - name: Unit tests for lib/mdnsd (internal builds that carry them)
         if: matrix.mdns == 'internal'
