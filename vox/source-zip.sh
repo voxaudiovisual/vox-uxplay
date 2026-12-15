@@ -10,6 +10,8 @@
 #                                      the MSYS2 source archive of every package in MANIFEST.txt,
 #                                      at the exact version shipped
 #
+# The package base and version come from pacman's local database (msys2-lib.sh); bundle-windows.sh
+# has usually downloaded the archives already, into the same cache.
 # Any missing source archive fails the run: a binary never ships without its source.
 #
 # Usage (inside an MSYS2 UCRT64 shell):
@@ -20,7 +22,7 @@ SRC=$1
 CI=$2
 BUNDLE=$3
 OUTZIP=$4
-MIRROR=${MSYS2_SOURCES_URL:-https://repo.msys2.org/mingw/sources}
+. "$(dirname "$0")/msys2-lib.sh"
 
 test -f "$BUNDLE/MANIFEST.txt" || { echo "no $BUNDLE/MANIFEST.txt" >&2; exit 1; }
 WORK=$(mktemp -d)
@@ -46,19 +48,15 @@ fi
 missing=()
 declare -A seen=()
 for pkg in $(awk 'NR>1 && $2!="vox-uxplay" {print $2}' "$BUNDLE/MANIFEST.txt" | sort -u); do
-  info=$(pacman -Qi "$pkg")
-  base=$(awk -F': *' '/^Base /{print $2; exit}' <<<"$info")
-  ver=$(awk -F': *' '/^Version /{print $2; exit}' <<<"$info")
-  [ -n "$base" ] && [ -n "$ver" ] || { missing+=("$pkg (no Base or Version from pacman -Qi)"); continue; }
-  # MSYS2 writes an epoch "1:2.3-1" as "1~2.3-1" in file names.
-  file="$base-${ver//:/\~}.src.tar.zst"
+  ver=$(pkg_version "$pkg" || true)
+  if ! archive=$(src_archive "$pkg"); then
+    missing+=("$pkg $ver -> $MSYS2_SOURCES_URL/$(src_archive_name "$pkg" || echo '?')")
+    continue
+  fi
+  file=$(basename "$archive")
   if [ -z "${seen[$file]:-}" ]; then
     seen[$file]=1
-    if ! curl -fsSL --retry 3 --retry-delay 5 -o "$STAGE/msys2/$file" "$MIRROR/$file"; then
-      rm -f "$STAGE/msys2/$file"
-      missing+=("$pkg -> $MIRROR/$file")
-      continue
-    fi
+    cp "$archive" "$STAGE/msys2/$file"
   fi
   printf '%s  %s  %s  %s\n' "$pkg" "$ver" "msys2/$file" "$(sha256sum "$STAGE/msys2/$file" | cut -d' ' -f1)" >> "$STAGE/SOURCES.txt"
 done

@@ -122,8 +122,11 @@ if [ "$missing" = 1 ]; then exit 1; fi
 
 # License texts of every package shipped. MSYS2 installs them under share/licenses/, named by the
 # package name or its pkgbase, with or without the mingw-w64-ucrt-x86_64- / mingw-w64- prefix.
-# A shipped file with no owning package, or a package with no license folder, fails the bundle:
-# we never ship a binary without its license.
+# Many packages under a standard license (GPL, LGPL, MIT, BSD) install none; for those we take the
+# upstream license files out of the package's MSYS2 source archive (the same archive the source zip
+# ships) and note where they came from. A shipped file with no owning package, or a package with no
+# license found either way, fails the bundle: we never ship a binary without its license.
+. "$(dirname "$0")/msys2-lib.sh"
 if awk 'NR>1 && $2=="unknown"' "$OUT/MANIFEST.txt" | grep -q .; then
   echo "files with no owning MSYS2 package (no license can be found for them):" >&2
   awk 'NR>1 && $2=="unknown" {print "  " $1}' "$OUT/MANIFEST.txt" >&2
@@ -131,23 +134,35 @@ if awk 'NR>1 && $2=="unknown"' "$OUT/MANIFEST.txt" | grep -q .; then
 fi
 nolicense=()
 for pkg in $(awk 'NR>1 && $2!="vox-uxplay" {print $2}' "$OUT/MANIFEST.txt" | sort -u); do
-  base=$(pacman -Qi "$pkg" | awk -F': *' '/^Base /{print $2; exit}')
+  base=$(pkg_base "$pkg" || true)
+  dest="$OUT/licenses/${pkg#mingw-w64-ucrt-x86_64-}"
   found=""
   for name in "${pkg#mingw-w64-ucrt-x86_64-}" "$pkg" "${base#mingw-w64-}" "$base"; do
     [ -n "$name" ] || continue
     d="$PREFIX/share/licenses/$name"
     if [ -d "$d" ] && [ -n "$(ls -A "$d")" ]; then
-      dest="$OUT/licenses/${pkg#mingw-w64-ucrt-x86_64-}"
       mkdir -p "$dest"
       cp -r "$d"/. "$dest/"
-      found=$d
+      found="share/licenses/$name"
       break
     fi
   done
-  if [ -z "$found" ]; then nolicense+=("$pkg (base ${base:-?})"); fi
+  if [ -z "$found" ]; then
+    archive=$(src_archive "$pkg" || true)
+    if [ -n "$archive" ] && extract_licenses "$archive" "$dest"; then
+      found="source archive $(basename "$archive")"
+      printf 'No license folder is installed by %s %s.\nThese files come from its MSYS2 source archive,\n%s/%s\n' \
+        "$pkg" "$(pkg_version "$pkg")" "$MSYS2_SOURCES_URL" "$(basename "$archive")" > "$dest/FROM-SOURCE-ARCHIVE.txt"
+    fi
+  fi
+  if [ -z "$found" ]; then
+    nolicense+=("$pkg (pkgbase ${base:-?})")
+  else
+    echo "license: $pkg <- $found"
+  fi
 done
 if [ "${#nolicense[@]}" -gt 0 ]; then
-  echo "shipped packages with no license folder under $PREFIX/share/licenses:" >&2
+  echo "shipped packages with no license under $PREFIX/share/licenses or in their source archive:" >&2
   printf '  %s\n' "${nolicense[@]}" >&2
   exit 1
 fi

@@ -11,6 +11,7 @@ We carry no source changes; this fork adds only the build files listed below.
 | `vox/bundle-windows.sh` | Copies `uxplay.exe`, its DLLs and the plugin set into a folder that runs without MSYS2. |
 | `vox/smoke-windows.ps1` | Tests that folder outside MSYS2 with a clean `PATH`. |
 | `vox/source-zip.sh` | Builds the corresponding source zip for that folder. |
+| `vox/msys2-lib.sh` | Shared helpers: package base and version, and source archive download and license extraction. |
 | `vox/dnssd.def` | Import definitions for Apple Bonjour's `dnssd.dll` (Bonjour builds only). |
 | `VOX-BUILD.md` | This file. |
 
@@ -72,14 +73,19 @@ packages CI uses.
 
 ## What CI checks
 
-- **Licenses.** `bundle-windows.sh` fails in two cases:
-  - A shipped file has no owning MSYS2 package.
-  - A shipped package has no license folder under `share/licenses/`. The check tries the package
-    name and its pacman `Base` name, each with and without the MinGW prefix, and the failure names
-    each package it missed.
+- **Licenses.** Every shipped package gets its license texts in `licenses/<package>/`.
+  `bundle-windows.sh` first looks under `share/licenses/`. It tries the package name and its
+  pkgbase, each with and without the MinGW prefix. pacman's `-Qi` doesn't print the pkgbase, so
+  the script reads `%BASE%` from pacman's local database.
 
-  A package that truly ships no license folder needs its license taken from its source archive.
-  Never skip it.
+  Many MSYS2 packages under a standard license (GPL, LGPL, MIT, BSD) install no license folder.
+  For each of those, the script takes the upstream license files (`COPYING*`, `LICENSE*`,
+  `COPYRIGHT*`) from the package's MSYS2 source archive and writes `FROM-SOURCE-ARCHIVE.txt`
+  beside them, naming that archive.
+
+  The bundle fails, and names each package it missed, in two cases:
+  - A shipped file has no owning MSYS2 package.
+  - A shipped package has no license found either way.
 - **Source.** `source-zip.sh` fails if any package's source archive is missing from the MSYS2
   mirror.
 - **The real pipelines.** `smoke-windows.ps1` runs outside MSYS2 with a clean `PATH`:
