@@ -179,14 +179,20 @@ struct mdnsd_s {
 
 /* ---------------------------------------------------------------- helpers */
 
+/* One write per line: the main thread prints too, and Vox Cast parses stdout by line. */
 static void mdns_log(const char *format, ...)
 {
+    char line[512];
     va_list args;
-    printf("mdnsd: ");
+    int length = snprintf(line, sizeof(line), "mdnsd: ");
+
     va_start(args, format);
-    vprintf(format, args);
+    vsnprintf(line + length, sizeof(line) - (size_t) length - 1, format, args);
     va_end(args);
-    printf("\n");
+    length = (int) strlen(line);
+    line[length] = '\n';
+    line[length + 1] = '\0';
+    fputs(line, stdout);
     fflush(stdout);
 }
 
