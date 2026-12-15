@@ -5,6 +5,9 @@
  *   cc -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c -o mdnsd_test -lpthread        (POSIX)
  *   gcc -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c lib/compat.c -o mdnsd_test.exe -lws2_32 -liphlpapi
  *
+ * On Windows it also scans the runner's real adapters with UXPLAY_MDNS_IF set to each adapter's
+ * own IPv4 address, the way Vox Cast sets it, and checks that adapter is the one used.
+ *
  * Covers: the on-link rule for unicast replies (RFC 6762 section 11), including a full legacy
  * query through mdns_handle_packet over loopback; the Windows adapter rules (VPN, host-side
  * virtual switches, no default gateway, UXPLAY_MDNS_IF); the POSIX interface-name rules.
@@ -79,21 +82,46 @@ static void test_on_link(void)
 static void test_adapters(void)
 {
     set_filter(NULL);
-    CHECK(!mdns_adapter_rejected(L"Intel(R) Ethernet Controller I226-V", L"Ethernet", 1, 0, 0), "wired NIC with a gateway is used");
-    CHECK(mdns_adapter_rejected(L"Intel(R) Ethernet Controller I226-V", L"Ethernet 2", 0, 0, 0), "NIC with no gateway is left out");
-    CHECK(!mdns_adapter_rejected(L"Intel(R) Ethernet Controller I226-V", L"Ethernet 2", 0, 1, 1), "NIC with no gateway is used when UXPLAY_MDNS_IF names it");
-    CHECK(mdns_adapter_rejected(L"Intel(R) Ethernet Controller I226-V", L"Ethernet", 1, 1, 0), "UXPLAY_MDNS_IF set: an adapter it does not name is left out");
-    CHECK(!mdns_adapter_rejected(L"Microsoft Hyper-V Network Adapter", L"Ethernet 3", 1, 0, 0), "a VM's own Hyper-V NIC is used");
-    CHECK(mdns_adapter_rejected(L"Hyper-V Virtual Ethernet Adapter", L"vEthernet (WSL)", 1, 0, 0), "host-side Hyper-V switch is left out");
-    CHECK(mdns_adapter_rejected(L"Some NIC", L"VETHERNET (Default Switch)", 1, 0, 0), "vEthernet friendly name is left out (any case)");
-    CHECK(mdns_adapter_rejected(L"TAP-Windows Adapter V9", L"OpenVPN", 1, 0, 0), "TAP-Windows is left out");
-    CHECK(mdns_adapter_rejected(L"tap-windows adapter v9", L"x", 1, 0, 0), "VPN match ignores case");
-    CHECK(mdns_adapter_rejected(L"ZeroTier Virtual Port", L"ZeroTier One", 1, 0, 0), "ZeroTier is left out");
-    CHECK(mdns_adapter_rejected(L"Wintun Userspace Tunnel", L"x", 1, 0, 0), "Wintun is left out");
-    CHECK(mdns_adapter_rejected(L"WireGuard Tunnel", L"wg0", 1, 0, 0), "WireGuard is left out");
-    CHECK(mdns_adapter_rejected(L"Tailscale Tunnel", L"Tailscale", 1, 0, 0), "Tailscale is left out");
-    CHECK(mdns_adapter_rejected(L"Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter for Windows x64", L"Ethernet 4", 1, 0, 0), "AnyConnect is left out");
-    CHECK(mdns_adapter_rejected(L"WireGuard Tunnel", L"wg0", 1, 1, 1), "a VPN adapter stays out even when named");
+    CHECK(!mdns_adapter_rejected(L"Intel(R) Ethernet Controller I226-V", L"Ethernet", 1, 0, 0, 0), "wired NIC with a gateway is used");
+    CHECK(mdns_adapter_rejected(L"Intel(R) Ethernet Controller I226-V", L"Ethernet 2", 0, 0, 0, 0), "NIC with no gateway is left out");
+    CHECK(!mdns_adapter_rejected(L"Intel(R) Ethernet Controller I226-V", L"Ethernet 2", 0, 1, 1, 0), "NIC with no gateway is used when UXPLAY_MDNS_IF names it");
+    CHECK(mdns_adapter_rejected(L"Intel(R) Ethernet Controller I226-V", L"Ethernet", 1, 1, 0, 0), "UXPLAY_MDNS_IF set: an adapter it does not name is left out");
+    CHECK(!mdns_adapter_rejected(L"Microsoft Hyper-V Network Adapter", L"Ethernet 3", 1, 0, 0, 0), "a VM's own Hyper-V NIC is used");
+    CHECK(mdns_adapter_rejected(L"Hyper-V Virtual Ethernet Adapter", L"vEthernet (WSL)", 1, 0, 0, 0), "host-side Hyper-V switch is left out");
+    CHECK(mdns_adapter_rejected(L"Some NIC", L"VETHERNET (Default Switch)", 1, 0, 0, 0), "vEthernet friendly name is left out (any case)");
+    CHECK(mdns_adapter_rejected(L"TAP-Windows Adapter V9", L"OpenVPN", 1, 0, 0, 0), "TAP-Windows is left out");
+    CHECK(mdns_adapter_rejected(L"tap-windows adapter v9", L"x", 1, 0, 0, 0), "VPN match ignores case");
+    CHECK(mdns_adapter_rejected(L"ZeroTier Virtual Port", L"ZeroTier One", 1, 0, 0, 0), "ZeroTier is left out");
+    CHECK(mdns_adapter_rejected(L"Wintun Userspace Tunnel", L"x", 1, 0, 0, 0), "Wintun is left out");
+    CHECK(mdns_adapter_rejected(L"WireGuard Tunnel", L"wg0", 1, 0, 0, 0), "WireGuard is left out");
+    CHECK(mdns_adapter_rejected(L"Tailscale Tunnel", L"Tailscale", 1, 0, 0, 0), "Tailscale is left out");
+    CHECK(mdns_adapter_rejected(L"Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter for Windows x64", L"Ethernet 4", 1, 0, 0, 0), "AnyConnect is left out");
+    CHECK(mdns_adapter_rejected(L"WireGuard Tunnel", L"wg0", 1, 1, 1, 0), "a VPN adapter stays out even when named");
+
+    /* 2026-12-15 (SAT-0003): an adapter named by its exact IPv4 address is used even when it is a
+     * host-side virtual switch (a Hyper-V external switch carries the LAN); VPNs stay out. */
+    CHECK(!mdns_adapter_rejected(L"Hyper-V Virtual Ethernet Adapter", L"vEthernet (External)", 1, 1, MDNS_NAMED_ADDR, 0),
+          "host-side Hyper-V switch named by IPv4 in UXPLAY_MDNS_IF is used");
+    CHECK(!mdns_adapter_rejected(L"Hyper-V Virtual Ethernet Adapter", L"vEthernet (LAN)", 0, 1, MDNS_NAMED_ADDR, 0),
+          "named host-side switch with no gateway is used");
+    CHECK(mdns_adapter_rejected(L"Hyper-V Virtual Ethernet Adapter", L"vEthernet (External)", 1, 1, 0, 0) == MDNS_SKIP_NOT_NAMED,
+          "UXPLAY_MDNS_IF set: an unnamed host-side switch is left out");
+    CHECK(mdns_adapter_rejected(L"Tailscale Tunnel", L"Tailscale", 1, 1, MDNS_NAMED_ADDR, 0) == MDNS_SKIP_VPN,
+          "Tailscale named by IPv4 stays out");
+    CHECK(mdns_adapter_rejected(L"Wintun Userspace Tunnel", L"x", 1, 1, MDNS_NAMED_ADDR, 0) == MDNS_SKIP_VPN,
+          "Wintun named by IPv4 stays out");
+    CHECK(mdns_adapter_rejected(L"TAP-Windows Adapter V9", L"OpenVPN", 1, 1, MDNS_NAMED_NAME, 0) == MDNS_SKIP_VPN,
+          "TAP-Windows named by name stays out");
+    CHECK(mdns_adapter_rejected(L"Hyper-V Virtual Ethernet Adapter", L"vEthernet (External)", 1, 0, 0, 0) == MDNS_SKIP_HOST_SWITCH,
+          "unnamed host-side switch is left out by default");
+    CHECK(!mdns_adapter_rejected(L"Hyper-V Virtual Ethernet Adapter", L"vEthernet (External)", 1, 0, 0, 1),
+          "fallback: a host-side switch with a gateway is used when no other adapter qualified");
+    CHECK(mdns_adapter_rejected(L"Hyper-V Virtual Ethernet Adapter", L"vEthernet (Default Switch)", 0, 0, 0, 1) == MDNS_SKIP_NO_GATEWAY,
+          "fallback: a host-side switch with no gateway stays out");
+    CHECK(mdns_adapter_rejected(L"Realtek PCIe GbE Family Controller", L"Ethernet", 1, 1, 0, 0) == MDNS_SKIP_NOT_NAMED,
+          "UXPLAY_MDNS_IF set: the Realtek NIC it does not name is left out");
+    CHECK(!mdns_adapter_rejected(L"Realtek PCIe GbE Family Controller", L"Ethernet", 1, 1, MDNS_NAMED_ADDR, 0),
+          "the Realtek NIC named by IPv4 is used");
 
     CHECK(!mdns_ifname_rejected("eth0", 1, 0, 0), "POSIX eth0 with a gateway is used");
     CHECK(mdns_ifname_rejected("eth1", 0, 0, 0), "POSIX interface with no gateway is left out");
@@ -104,14 +132,51 @@ static void test_adapters(void)
 
     set_filter("Ethernet 2, 10.10.30.175");
     CHECK(mdns_filter_set(), "UXPLAY_MDNS_IF is seen");
-    CHECK(mdns_iface_named("ethernet 2", 0), "UXPLAY_MDNS_IF names an interface by name (any case)");
+    CHECK(mdns_iface_named("ethernet 2", 0) == MDNS_NAMED_NAME, "UXPLAY_MDNS_IF names an interface by name (any case)");
     {
         struct in_addr a;
         inet_pton(AF_INET, "10.10.30.175", &a);
-        CHECK(mdns_iface_named("Ethernet", a.s_addr), "UXPLAY_MDNS_IF names an interface by IPv4 address");
+        CHECK(mdns_iface_named("Ethernet", a.s_addr) == MDNS_NAMED_ADDR, "UXPLAY_MDNS_IF names an interface by IPv4 address");
+        CHECK(mdns_iface_named(NULL, a.s_addr) == MDNS_NAMED_ADDR, "UXPLAY_MDNS_IF names an address with no interface name");
         inet_pton(AF_INET, "10.10.30.176", &a);
         CHECK(!mdns_iface_named("Ethernet", a.s_addr), "UXPLAY_MDNS_IF does not name another interface");
     }
+    set_filter(NULL);
+}
+
+/* The runner's real adapters: for each adapter the default scan uses, UXPLAY_MDNS_IF set to its
+ * IPv4 address (as Vox Cast sets it) must keep that adapter, with that address, and only it. */
+static void test_real_scan(void)
+{
+    mdns_iface_t all[MDNS_MAX_IFACES];
+    char skipped[MDNS_SKIPPED_MAX];
+    int n;
+
+    set_filter(NULL);
+    n = mdns_scan_ifaces(all, MDNS_MAX_IFACES, skipped, sizeof(skipped));
+    printf("info: default scan: %d interface(s); skipped: %s\n", n, skipped[0] ? skipped : "none");
+    CHECK(n > 0, "default scan finds at least one adapter on this machine");
+    for (int i = 0; i < n; i++) {
+        mdns_iface_t one[MDNS_MAX_IFACES];
+        char ip[INET_ADDRSTRLEN] = "";
+        char what[256];
+        struct in_addr in;
+        int m;
+        if (!all[i].ipv4) {
+            continue;
+        }
+        in.s_addr = all[i].ipv4;
+        inet_ntop(AF_INET, &in, ip, sizeof(ip));
+        set_filter(ip);
+        m = mdns_scan_ifaces(one, MDNS_MAX_IFACES, skipped, sizeof(skipped));
+        printf("info: UXPLAY_MDNS_IF=%s: %d interface(s)%s%s; skipped: %s\n", ip, m, m ? ", first " : "",
+               m ? one[0].name : "", skipped[0] ? skipped : "none");
+        snprintf(what, sizeof(what), "UXPLAY_MDNS_IF=%s keeps exactly \"%s\" with that address", ip, all[i].name);
+        CHECK(m == 1 && one[0].ipv4 == all[i].ipv4 && !strcmp(one[0].name, all[i].name), what);
+    }
+    set_filter("203.0.113.254");
+    n = mdns_scan_ifaces(all, MDNS_MAX_IFACES, skipped, sizeof(skipped));
+    CHECK(n == 0, "UXPLAY_MDNS_IF naming an address no adapter has keeps nothing");
     set_filter(NULL);
 }
 
@@ -194,6 +259,7 @@ int main(void)
     test_on_link();
     test_adapters();
     test_handle_packet();
+    test_real_scan();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
