@@ -1,0 +1,14 @@
+; Import definitions for Apple Bonjour's dnssd.dll (x64). Only the functions UxPlay calls
+; (lib/dnssd.c, v1.73.x and lib/dns_sd/dns_sd.c in 1.74 with USE_DNS_SD=1).
+; dlltool -d dnssd.def -D dnssd.dll -l dnssd.lib
+LIBRARY dnssd.dll
+EXPORTS
+    DNSServiceRegister
+    DNSServiceRefDeallocate
+    DNSServiceRefSockFD
+    DNSServiceProcessResult
+    TXTRecordCreate
+    TXTRecordDeallocate
+    TXTRecordSetValue
+    TXTRecordGetBytesPtr
+    TXTRecordGetLength
