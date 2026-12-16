@@ -201,11 +201,11 @@ jobs:
           MDNS: ${{ matrix.mdns }}
         run: |
           set -euo pipefail
-          sdedir="$RUNNER_TEMP/sde"
+          sdedir="$(cygpath -u "$RUNNER_TEMP")/sde"
           mkdir -p "$sdedir"
           curl -fsSL --retry 3 "$SDE_URL" -o "$RUNNER_TEMP/sde.tar.xz"
           echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum -c -
-          tar --force-local -xJf "$RUNNER_TEMP/sde.tar.xz" -C "$sdedir" --strip-components=1
+          tar -xJf "$(cygpath -u "$RUNNER_TEMP")/sde.tar.xz" -C "$sdedir" --strip-components=1
           ls "$sdedir" | head -20
           sde="$(cygpath -w "$sdedir/sde.exe")"
           root="$(cygpath -w "$PWD/dist/vox-uxplay-$BUILD_NAME-win-x64")"
