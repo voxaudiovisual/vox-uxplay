@@ -106,11 +106,14 @@ packages CI uses.
     build, only `gst-inspect` checks the plugins.
 - **CPU baseline.** The build targets `x86-64-v2` with `-DNO_MARCH_NATIVE=ON`.
   `vox/check-cpu-baseline.sh` then disassembles `uxplay.exe` (and any DLL the build makes) and
-  fails on any AVX, AVX2 or AVX-512 instruction. The runner's CPU has those features, so the smoke
+  fails on any AVX, AVX2 or AVX-512 instruction, and on the non-AVX x86-64-v3 extras (andn, bextr,
+  blsi, blsmsk, blsr, bzhi, mulx, pdep, pext, rorx, sarx, shlx, shrx, lzcnt, tzcnt, movbe, adcx, adox). The runner's CPU has those features, so the smoke
   test alone can't catch them. `vox-1.74-dev-13c7b87-1` was built with `-march=native` on a runner
   with AVX-512. On SAT-0003, which has no AVX-512, it crash-looped with 0xC000001D
   (STATUS_ILLEGAL_INSTRUCTION) before mDNS started. The bundled MSYS2 DLLs aren't checked: FFmpeg
-  and the others pick their AVX code at run time.
+  and the others pick their AVX code at run time. `vox/sde-check.ps1` covers them: it runs the
+  bundled `uxplay.exe -h` and `gst-inspect-1.0` (which loads the plugins) under Intel SDE emulating
+  a Nehalem CPU (`sde -nhm`), and fails on any illegal or unsupported instruction.
 - **lib/mdnsd unit tests (internal builds).** `lib/mdnsd/test/mdnsd_test.c` checks the on-link rule
   for unicast replies (including a legacy query through the real handler over loopback), the
   adapter rules and `UXPLAY_MDNS_IF`.
