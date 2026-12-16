@@ -245,7 +245,9 @@ cache refreshes are QM. The responder now:
 - counts its sends per family and prints them 15 s after start, then each minute something was sent:
   `mdnsd: stats IPv4: multicast sent N, ok N, failed N; unicast sent N, ok N, failed N; multicast
   via "<name>" from <address> (bound socket); last error none`. "ok" means the socket took the
-  packet, not that it reached the network.
+  packet, not that it reached the network. A failed send reads `last error 10065 (<Windows text>)
+  on multicast via "<name>"`. Every `mdnsd:` line is now one line: the CR LF that Windows error
+  strings end with is dropped.
 
 ## GPL notes
 

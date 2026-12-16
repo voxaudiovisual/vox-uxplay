@@ -421,6 +421,10 @@ static void test_send_socket_and_stats(void)
     CHECK(!strncmp(line, "stats IPv4: multicast sent 2, ok ", 33) &&
           contains(line, "; unicast sent 1, ok 1, failed 0; multicast via \"test1\" from 127.0.0.1 (bound socket); last error "),
           "stats line format");
+    CHECK(!strchr(line, '\n') && !strchr(line, '\r'), "stats line is one line (no CR or LF from an error string)");
+    if (m->stats[FAM4].mcast.failed) {
+        CHECK(contains(line, "; last error ") && contains(line, ") on multicast via \"test1\""), "last error names the error and the interface");
+    }
     mdns_format_stats(m, FAM6, line, sizeof(line));
     CHECK(!strcmp(line, "stats IPv6: multicast sent 0, ok 0, failed 0; unicast sent 0, ok 0, failed 0; "
                         "multicast via none; last error none"), "stats line with nothing sent");

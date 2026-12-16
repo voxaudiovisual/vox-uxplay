@@ -229,6 +229,15 @@ static void mdns_log(const char *format, ...)
     vsnprintf(line + length, sizeof(line) - (size_t) length - 1, format, args);
     va_end(args);
     length = (int) strlen(line);
+    /* One line, whatever the text holds: Windows error strings end in CR LF. */
+    while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r' || line[length - 1] == ' ')) {
+        line[--length] = '\0';
+    }
+    for (int i = 0; i < length; i++) {
+        if (line[i] == '\n' || line[i] == '\r') {
+            line[i] = ' ';
+        }
+    }
     line[length] = '\n';
     line[length + 1] = '\0';
     fputs(line, stdout);
@@ -714,10 +723,21 @@ static void mdns_count_send(mdnsd_t *mdnsd, mdns_iface_t *iface, int family, mdn
 
     c->sent++;
     if (error) {
+        char text[128];
+        size_t n;
+        snprintf(text, sizeof(text), "%s", SOCKET_ERROR_STRING(error));
+        n = strlen(text);
+        while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == ' ' || text[n - 1] == '.')) {
+            text[--n] = '\0';
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (text[i] == '\r' || text[i] == '\n') {
+                text[i] = ' ';
+            }
+        }
         c->failed++;
-        snprintf(st->last_error, sizeof(st->last_error), "error %d (%s) on %s via \"%s\"", error,
-                 SOCKET_ERROR_STRING(error), mode == SEND_MULTICAST ? "multicast" : "unicast",
-                 iface ? iface->name : "?");
+        snprintf(st->last_error, sizeof(st->last_error), "%d (%s) on %s via \"%s\"", error, text,
+                 mode == SEND_MULTICAST ? "multicast" : "unicast", iface ? iface->name : "?");
     } else {
         c->ok++;
     }
