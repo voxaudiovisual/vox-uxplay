@@ -7,7 +7,9 @@
 #        path C: -vrtp "config-interval=1 ! ..."   log kept as ci-startup-vrtp.txt
 #      An early exit, a pipeline parse failure, a missing element or any "*** ERROR:" line fails it.
 #   4. internal (lib/mdnsd) builds: with uxplay running, vox/mdns-check.py asks for it the way iOS
-#      and plain resolvers do and checks every answer (log kept as ci-mdns-check.txt).
+#      and plain resolvers do and checks every answer (log kept as ci-mdns-check.txt). Builds whose
+#      responder says how IPv4 multicast goes out ("mdnsd: IPv4 multicast on ...") must also send it
+#      from a bound socket, counted ok in an "mdnsd: stats IPv4" line.
 param([Parameter(Mandatory = $true)][string]$Root, [string]$Mdns = 'internal')
 $ErrorActionPreference = 'Stop'
 
@@ -99,9 +101,13 @@ function Invoke-MdnsCheck {
   $err = Join-Path $env:RUNNER_TEMP 'uxplay-mdns-stderr.txt'
   $argLine = '-n "Vox CI Room" -nh -p -nofreeze -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=5000"'
   $p = Start-Process -FilePath $uxplay -ArgumentList $argLine -RedirectStandardOutput $out -RedirectStandardError $err -NoNewWindow -PassThru
+  $started = Get-Date
   Start-Sleep -Seconds 6
   $check = & $python -I $mdnsCheck 'Vox CI Room' 2>&1 | ForEach-Object { "$_" }
   $code = $LASTEXITCODE
+  # The responder prints its first "mdnsd: stats" lines 15 s after it starts.
+  $wait = 18 - ((Get-Date) - $started).TotalSeconds
+  if ($wait -gt 0) { Start-Sleep -Seconds ([math]::Ceiling($wait)) }
   $exited = $p.HasExited
   if (-not $exited) { Stop-Process -Id $p.Id -Force; Start-Sleep -Milliseconds 500 }
   $lines = @("---- vox/mdns-check.py 'Vox CI Room' (exit $code)") + $check + @('', "---- uxplay $argLine") + @(Get-Content $out) + @('---- stderr ----') + @(Get-Content $err)
@@ -110,6 +116,17 @@ function Invoke-MdnsCheck {
   $problems = @()
   if ($exited) { $problems += "uxplay exited by itself during the mDNS check (exit $($p.ExitCode))" }
   if ($code -ne 0) { $problems += "vox/mdns-check.py failed (exit $code); see ci-mdns-check.txt" }
+  # Builds that carry the 2026-12-16 responder: IPv4 multicast goes out of the interface's own
+  # socket (bound to its address, port 5353), and the stats line counts it as sent and ok.
+  $text = (Get-Content $out -Raw)
+  if ($text -match 'mdnsd: IPv4 multicast on ') {
+    if ($text -notmatch 'mdnsd: IPv4 multicast on ".*" goes out from \S+:5353 \(bound socket\)') {
+      $problems += 'the responder did not open a bound IPv4 multicast socket (no "goes out from ...:5353 (bound socket)" line)'
+    }
+    $m = [regex]::Match($text, 'mdnsd: stats IPv4: multicast sent (\d+), ok (\d+), failed (\d+);[^\r\n]*\(bound socket\)')
+    if (-not $m.Success) { $problems += 'no "mdnsd: stats IPv4" line with multicast via a bound socket' }
+    elseif ([int]$m.Groups[2].Value -lt 1) { $problems += "no IPv4 multicast was sent ok: $($m.Value)" }
+  }
   return $problems
 }
 

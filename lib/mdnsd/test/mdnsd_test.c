@@ -8,7 +8,9 @@
  * Covers: the on-link rule for unicast replies (RFC 6762 section 11), including a full legacy
  * query through mdns_handle_packet over loopback; instance names with a space and an '@' in the
  * PTR target and the SRV and TXT owners (RFC 6763 4.1), and the cache-flush bit; the Windows adapter rules (VPN, host-side
- * virtual switches, no default gateway, UXPLAY_MDNS_IF); the POSIX interface-name rules.
+ * virtual switches, no default gateway, UXPLAY_MDNS_IF); the POSIX interface-name rules; the
+ * per-record multicast rate limit; IPv4 multicast through the interface's own bound socket, the
+ * send counters and the "stats" line (2026-12-16).
  */
 #include "../mdnsd.c"
 
@@ -311,6 +313,142 @@ static void test_instance_names(void)
     mdnsd_destroy(m);
 }
 
+/* A responder with _airplay._tcp registered and one IPv4 interface, for the send tests. */
+static mdnsd_t *airplay_responder(const char *iface_ip, const char *iface_mask)
+{
+    mdnsd_t *m = mdnsd_init("test-host.local");
+    mdnsd_service_t ap;
+    memset(&ap, 0, sizeof(ap));
+    snprintf(ap.type, sizeof(ap.type), "_airplay._tcp.local");
+    snprintf(ap.instance, sizeof(ap.instance), "Vox Showroom");
+    ap.port = 7000;
+    ap.registered = 1;
+    mdnsd_txt_add(&ap.txt, "deviceid", "00:e0:0f:00:63:f6");
+    mdnsd_set_services(m, &ap, NULL);
+    m->ifaces[0] = iface4(iface_ip, iface_mask, 1);
+    m->iface_count = 1;
+    return m;
+}
+
+/* A QM query (port 5353, to the group) for one record of "Vox Showroom._airplay._tcp.local",
+ * from an off-link sender so that no unicast copy goes anywhere. */
+static void qm_query(mdnsd_t *m, uint16_t qtype)
+{
+    unsigned char query[96];
+    size_t q = 0;
+    struct sockaddr_in from = v4("203.0.113.9", 5353);
+    mdns_recv_info_t info;
+
+    memset(query, 0, 12);
+    query[5] = 1;
+    q = 12;
+    memcpy(query + q, "\x0cVox Showroom\x08_airplay\x04_tcp\x05local\x00", 34); q += 34;
+    query[q++] = (unsigned char) (qtype >> 8); query[q++] = (unsigned char) qtype;
+    query[q++] = 0; query[q++] = 1;
+
+    memset(&info, 0, sizeof(info));
+    memcpy(&info.from, &from, sizeof(from));
+    info.from_len = sizeof(from);
+    info.ifindex = 1;
+    info.dst_known = 1;
+    info.dst_multicast = 1;
+    mdns_handle_packet(m, FAM4, query, q, &info);
+}
+
+/* RFC 6762 section 6: the one-second limit is per record. A TXT question right after an SRV
+ * answer still gets its multicast; the same SRV question again within the second does not. */
+static void test_rate_limit_per_record(void)
+{
+    mdnsd_t *m = airplay_responder("127.0.0.1", "255.0.0.0");
+    int tx = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    m->sock_fd[FAM4] = tx;
+
+    qm_query(m, DNS_TYPE_SRV);
+    CHECK(m->ifaces[0].last_multicast[FAM4][REC_SRV_AP] != 0, "QM SRV: the SRV record is multicast");
+    CHECK(m->ifaces[0].last_multicast[FAM4][REC_TXT_AP] == 0, "QM SRV: the TXT record is not marked as multicast");
+    CHECK(m->stats[FAM4].mcast.sent == 1, "QM SRV: one multicast packet");
+    qm_query(m, DNS_TYPE_TXT);
+    CHECK(m->ifaces[0].last_multicast[FAM4][REC_TXT_AP] != 0, "QM TXT in the same second: TXT is still multicast");
+    CHECK(m->stats[FAM4].mcast.sent == 2, "QM TXT in the same second: a second multicast packet");
+    qm_query(m, DNS_TYPE_SRV);
+    CHECK(m->stats[FAM4].mcast.sent == 2, "QM SRV again in the same second: no multicast (rate limit)");
+    CHECK(m->stats[FAM4].ucast.sent == 0, "off-link querier: no unicast copy");
+
+    m->sock_fd[FAM4] = -1;
+    CLOSESOCKET(tx);
+    mdnsd_destroy(m);
+}
+
+static int contains(const char *text, const char *part)
+{
+    return strstr(text, part) != NULL;
+}
+
+/* IPv4 multicast goes out of the interface's own socket when it has one, the shared socket
+ * otherwise; every send is counted and the stats line says which socket was used. */
+static void test_send_socket_and_stats(void)
+{
+    mdnsd_t *m = airplay_responder("127.0.0.1", "255.0.0.0");
+    int shared = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    int own = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    mdns_packet_t pkt;
+    char line[900];
+    struct sockaddr_in rx_addr = v4("127.0.0.1", 0);
+    socklen_t len = sizeof(rx_addr);
+    int rx = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    bind(rx, (struct sockaddr *) &rx_addr, sizeof(rx_addr));
+    getsockname(rx, (struct sockaddr *) &rx_addr, &len);
+
+    m->sock_fd[FAM4] = shared;
+    mdns_begin_packet(&pkt, 0, NULL, 0, 0);
+
+    mdns_send_packet(m, &m->ifaces[0], FAM4, SEND_MULTICAST, NULL, 0, &pkt);
+    CHECK(m->stats[FAM4].mcast.sent == 1, "multicast without an own socket is counted");
+    CHECK(contains(m->stats[FAM4].mcast_via, "\"test1\" from 127.0.0.1 (shared socket)"), "it went out the shared socket");
+
+    m->ifaces[0].send4_fd = own;
+    m->ifaces[0].send4_open = 1;
+    mdns_send_packet(m, &m->ifaces[0], FAM4, SEND_MULTICAST, NULL, 0, &pkt);
+    CHECK(m->stats[FAM4].mcast.sent == 2, "multicast with an own socket is counted");
+    CHECK(contains(m->stats[FAM4].mcast_via, "(bound socket)"), "it went out the interface's own socket");
+    CHECK(m->stats[FAM4].mcast.ok + m->stats[FAM4].mcast.failed == 2, "each multicast is ok or failed");
+
+    mdns_send_packet(m, &m->ifaces[0], FAM4, SEND_UNICAST, (struct sockaddr *) &rx_addr, sizeof(rx_addr), &pkt);
+    CHECK(m->stats[FAM4].ucast.sent == 1 && m->stats[FAM4].ucast.ok == 1, "a unicast reply over loopback is counted ok");
+
+    mdns_format_stats(m, FAM4, line, sizeof(line));
+    printf("      %s\n", line);
+    CHECK(!strncmp(line, "stats IPv4: multicast sent 2, ok ", 33) &&
+          contains(line, "; unicast sent 1, ok 1, failed 0; multicast via \"test1\" from 127.0.0.1 (bound socket); last error "),
+          "stats line format");
+    mdns_format_stats(m, FAM6, line, sizeof(line));
+    CHECK(!strcmp(line, "stats IPv6: multicast sent 0, ok 0, failed 0; unicast sent 0, ok 0, failed 0; "
+                        "multicast via none; last error none"), "stats line with nothing sent");
+
+    m->ifaces[0].send4_open = 0;
+    m->sock_fd[FAM4] = -1;
+    CLOSESOCKET(own);
+    CLOSESOCKET(shared);
+    CLOSESOCKET(rx);
+    mdnsd_destroy(m);
+}
+
+/* The interface's own socket: bound to its address and port 5353. */
+static void test_open_send4(void)
+{
+    mdns_iface_t i = iface4("127.0.0.1", "255.0.0.0", 1);
+    struct sockaddr_in a;
+    socklen_t len = sizeof(a);
+    int fd = mdns_open_send4(&i);
+    if (fd < 0) {
+        printf("skip: cannot bind 127.0.0.1:5353 here (error %d)\n", -fd);
+        return;
+    }
+    getsockname(fd, (struct sockaddr *) &a, &len);
+    CHECK(a.sin_addr.s_addr == i.ipv4 && ntohs(a.sin_port) == MDNS_PORT, "own IPv4 socket is bound to the interface address, port 5353");
+    CLOSESOCKET(fd);
+}
+
 int main(void)
 {
 #ifdef WIN32
@@ -322,6 +460,9 @@ int main(void)
     test_adapters();
     test_handle_packet();
     test_instance_names();
+    test_rate_limit_per_record();
+    test_send_socket_and_stats();
+    test_open_send4();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

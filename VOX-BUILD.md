@@ -113,7 +113,8 @@ packages CI uses.
   and the others pick their AVX code at run time.
 - **lib/mdnsd unit tests (internal builds).** `lib/mdnsd/test/mdnsd_test.c` checks the on-link rule
   for unicast replies (including a legacy query through the real handler over loopback), the
-  adapter rules and `UXPLAY_MDNS_IF`.
+  adapter rules and `UXPLAY_MDNS_IF`, the per-record multicast rate limit, IPv4 multicast through
+  the interface's own bound socket, and the send counters and `mdnsd: stats` line.
 - **Service discovery (internal builds).** With uxplay running, `vox/mdns-check.py` asks for it on
   the runner's own adapter and fails the build unless:
   - a multicast browse from port 5353 gets a multicast answer: the PTR, with SRV, TXT and the A
@@ -220,6 +221,31 @@ a tunnel, a host-side virtual switch (Hyper-V, WSL, VirtualBox, VMware) or a VPN
 comma-separated interface names or IPv4 addresses) limits it to the interfaces it names, and lets
 a named interface with no gateway in. On macOS and the BSDs the gateway rule is not applied. It
 does not probe for name conflicts (RFC 6762 section 8.1).
+
+**2026-12-16, `lib/mdnsd`: IPv4 multicast from its own socket, per-record rate limit, send
+counters.** Measured from a Mac on SAT-0003's LAN: 0 of about 140 IPv4 queries got a multicast
+answer from the responder, while Windows' own mDNS service on the same box multicast over IPv4
+10 of 10 times, and the responder logged no send error. Its IPv6 multicast arrived. Apple's
+mDNSResponder keeps a unicast answer only within 2 s of its own QU query for that record, so the
+unicast copy sent to QM queriers (2026-12-15) does not help iPhones or Macs: their retries and
+cache refreshes are QM. The responder now:
+
+- sends IPv4 multicast out of a socket per interface, bound to that interface's address and port
+  5353, with `IP_MULTICAST_IF` set once to that address (TTL 255, loopback on). If the bind fails
+  it logs `mdnsd: IPv4 multicast on "<name>" cannot use a bound socket: error N (...); it goes out
+  the shared socket` and uses the shared socket as before. `UXPLAY_MDNS_V4_SEND=shared` forces the
+  shared socket, for an A/B test on a box. Unicast sent to the interface's address and port 5353
+  now lands on that socket (the more specific bind wins), and the responder answers it there. On
+  Windows this also takes such unicast away from Windows' own mDNS service. IPv6 is unchanged;
+- logs which way each interface's IPv4 multicast goes: `mdnsd: IPv4 multicast on "<name>" goes
+  out from <address>:5353 (bound socket)`;
+- keeps the one-second multicast limit, and the QU "quarter of the TTL" check, per record (RFC 6762
+  section 6), not per service: an answer for one record no longer holds back another record asked
+  for in the same second;
+- counts its sends per family and prints them 15 s after start, then each minute something was sent:
+  `mdnsd: stats IPv4: multicast sent N, ok N, failed N; unicast sent N, ok N, failed N; multicast
+  via "<name>" from <address> (bound socket); last error none`. "ok" means the socket took the
+  packet, not that it reached the network.
 
 ## GPL notes
 
