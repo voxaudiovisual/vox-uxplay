@@ -12,7 +12,7 @@
  * per-record multicast rate limit; IPv4 multicast through the interface's own bound socket, the
  * send counters and the "stats" line (2026-12-16); a send error on a bound socket forces a full
  * rescan, with a per-interface back-off, a log throttle and an announce gate; a rebuild that
- * fails is retried (2026-12-16).
+ * fails is retried, and so is a bind or join that fails at start (2026-12-16).
  */
 #include "../mdnsd.c"
 
@@ -507,14 +507,18 @@ static void test_send4_forced_reopen(void)
     CHECK(how == (MDNS_RESCAN_FORCE | MDNS_RESCAN_ANNOUNCE) && i->send4_streak == 1 && i->send4_reopens == 1,
           "first forced rescan: full rebuild, logged (not quiet), announced");
 
-    /* The rebuild replaces the list: the same interface keeps its back-off, not its mark. */
+    /* The rebuild replaces the list: the same interface keeps its back-off; its mark is cleared
+     * once its new sockets are open, and that counts as coming back (so the rebuild announces). */
     {
         mdns_iface_t fresh = iface4("127.0.0.1", "255.0.0.0", 1);
         mdns_iface_t moved = iface4("10.1.0.5", "255.255.255.0", 1);
+        int back;
         mdns_send4_carry(&fresh, 1, i, 1);
         mdns_send4_carry(&moved, 1, i, 1);
+        back = mdns_send4_remark(&fresh, 1);
         CHECK(fresh.send4_streak == 1 && fresh.send4_reopen_at == t0 && fresh.send4_reopens == 1 &&
-              !fresh.send4_reopen, "a rebuilt interface keeps its back-off and loses its mark");
+              !fresh.send4_reopen && back == 1,
+              "a rebuilt interface keeps its back-off; its new sockets opened, so it is back and unmarked");
         CHECK(!moved.send4_streak && !moved.send4_reopens, "an interface with a new address starts over");
         i->send4_reopen = 0;
     }
@@ -587,7 +591,7 @@ static void test_send4_failed_reopen_retried(void)
     fresh = iface4("127.0.0.1", "255.0.0.0", 1);
     mdns_send4_carry(&fresh, 1, &old, 1);
     fresh.open_error4 = ERR_ADDRNOTAVAIL;
-    mdns_send4_remark(&fresh, 1);
+    CHECK(mdns_send4_remark(&fresh, 1) == 0, "nothing came back, so the forced rebuild does not announce");
     m->ifaces[0] = fresh;
     CHECK(fresh.send4_reopen == ERR_ADDRNOTAVAIL && fresh.send4_streak == 1,
           "a rebuild that did not get the bound socket or the group marks the interface again");
@@ -602,7 +606,7 @@ static void test_send4_failed_reopen_retried(void)
     fresh = iface4("127.0.0.1", "255.0.0.0", 1);
     mdns_send4_carry(&fresh, 1, &old, 1);
     fresh.open_error4 = 0;
-    mdns_send4_remark(&fresh, 1);
+    CHECK(mdns_send4_remark(&fresh, 1) == 1, "the retry works: the interface is back (the rebuild announces)");
     m->ifaces[0] = fresh;
     m->next_rescan = t0 + 5000 + MDNS_RESCAN_MS;
     mdns_send4_schedule_locked(m);
@@ -621,6 +625,31 @@ static void test_send4_failed_reopen_retried(void)
     mdnsd_destroy(m);
 }
 
+/* At start (mdnsd_start): a bind or join that failed is marked and retried at once, then on the
+ * normal back-off; an interface that opened fine is left alone. */
+static void test_send4_start_remark(void)
+{
+    mdnsd_t *m = airplay_responder("127.0.0.1", "255.0.0.0");
+    const uint64_t t0 = 3000000;
+
+    m->ifaces[1] = iface4("10.1.0.5", "255.255.255.0", 2);
+    m->iface_count = 2;
+    m->ifaces[0].open_error4 = ERR_ADDRNOTAVAIL;
+    m->next_rescan = t0 + MDNS_RESCAN_MS;
+    CHECK(mdns_send4_remark(m->ifaces, m->iface_count) == 0 && m->ifaces[0].send4_reopen == ERR_ADDRNOTAVAIL &&
+          !m->ifaces[1].send4_reopen, "start: the interface whose bind failed is marked, the other is not");
+    mdns_send4_schedule_locked(m);
+    CHECK(m->next_rescan == 0, "start: its first retry is due at once");
+    CHECK(mdns_send4_rescan_flags_locked(m, t0) & MDNS_RESCAN_FORCE, "start: the retry is a forced rescan");
+    mdnsd_destroy(m);
+
+#ifdef WIN32
+    CHECK(mdns_dad_usable(IpDadStatePreferred) && !mdns_dad_usable(IpDadStateTentative) &&
+          !mdns_dad_usable(IpDadStateDuplicate) && !mdns_dad_usable(IpDadStateDeprecated),
+          "Windows scan: only an address whose duplicate address detection finished (preferred) is used");
+#endif
+}
+
 int main(void)
 {
 #ifdef WIN32
@@ -637,6 +666,7 @@ int main(void)
     test_open_send4();
     test_send4_forced_reopen();
     test_send4_failed_reopen_retried();
+    test_send4_start_remark();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

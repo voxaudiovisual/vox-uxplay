@@ -63,8 +63,11 @@
  *    "mdnsd: reopen ..." line is logged for the first and every 10th, and the
  *    records are announced again only if the last forced rescan was 30 s ago.
  *    A rebuild that leaves an interface's IPv4 group not joined, or without its
- *    bound socket, marks it again, so it is retried on the same back-off; a
- *    quiet rebuild still logs an interface whose state changed.
+ *    bound socket, marks it again, so it is retried on the same back-off (at
+ *    start too); a quiet rebuild still logs an interface whose state changed,
+ *    and announces only if a marked interface came back. On Windows an IPv4
+ *    address counts only once duplicate address detection has finished, so the
+ *    list changes (and is rebuilt) when an address settles.
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -1240,6 +1243,13 @@ static int mdns_source_on_link(int family, const mdns_iface_t *iface, const stru
 }
 
 #ifdef WIN32
+/* An address still in duplicate address detection (tentative), a duplicate or a deprecated one
+ * is left out, IPv4 and IPv6 alike: binding to it fails or the stack does not send from it. */
+static int mdns_dad_usable(IP_DAD_STATE state)
+{
+    return state == IpDadStatePreferred;
+}
+
 static int mdns_scan_ifaces(mdns_iface_t *out, int max)
 {
     ULONG buflen = 16384;
@@ -1284,7 +1294,7 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
 
         for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u; u = u->Next) {
             struct sockaddr *sa = u->Address.lpSockaddr;
-            if (!sa) {
+            if (!sa || !mdns_dad_usable(u->DadState)) {
                 continue;
             }
             if (sa->sa_family == AF_INET) {
@@ -1296,8 +1306,7 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
                 }
             } else if (sa->sa_family == AF_INET6 && a->Ipv6IfIndex) {
                 struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) sa;
-                if (!iface.has_ipv6 && IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) &&
-                    u->DadState == IpDadStatePreferred) {
+                if (!iface.has_ipv6 && IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
                     memcpy(iface.ipv6, &sin6->sin6_addr, 16);
                     iface.has_ipv6 = 1;
                 }
@@ -1727,8 +1736,8 @@ static int mdns_open_sockets_locked(mdnsd_t *mdnsd, int quiet)
 
 /* Before a rebuilt list is opened: an interface with the same name and IPv4 address keeps its
  * forced-rescan back-off, its last logged send error (so a forced rescan does not log the same
- * failure again) and what its lines last said (so a quiet rebuild logs only changes). Its mark is
- * not kept: its sockets are new (mdns_send4_remark marks it again if they failed). */
+ * failure again), what its lines last said (so a quiet rebuild logs only changes) and its mark,
+ * which mdns_send4_remark settles once the new sockets are open. */
 static void mdns_send4_carry(mdns_iface_t *ifaces, int count, const mdns_iface_t *old, int old_count)
 {
     for (int i = 0; i < count; i++) {
@@ -1739,23 +1748,31 @@ static void mdns_send4_carry(mdns_iface_t *ifaces, int count, const mdns_iface_t
                 ifaces[i].send4_reopens = old[j].send4_reopens;
                 ifaces[i].send_error[FAM4] = old[j].send_error[FAM4];
                 ifaces[i].logged_state = old[j].logged_state;
-                ifaces[i].send4_reopen = 0;
+                ifaces[i].send4_reopen = old[j].send4_reopen; /* settled by mdns_send4_remark */
                 break;
             }
         }
     }
 }
 
-/* After a rebuild: an interface with IPv4 that did not join the group, or did not get its bound
- * socket (unless UXPLAY_MDNS_V4_SEND=shared), is marked again, so it is retried on its own
- * back-off rather than left so while the list looks unchanged. */
-static void mdns_send4_remark(mdns_iface_t *ifaces, int count)
+/* After the sockets are opened (at start or in a rebuild): an interface with IPv4 that did not
+ * join the group, or did not get its bound socket (unless UXPLAY_MDNS_V4_SEND=shared), is marked
+ * (again), so it is retried on its own back-off rather than left so while the list looks
+ * unchanged; a marked one that did get them has its mark cleared. Returns how many marked
+ * interfaces came back. */
+static int mdns_send4_remark(mdns_iface_t *ifaces, int count)
 {
+    int back = 0;
+
     for (int i = 0; i < count; i++) {
         if (ifaces[i].ipv4 && ifaces[i].open_error4) {
             ifaces[i].send4_reopen = ifaces[i].open_error4;
+        } else if (ifaces[i].send4_reopen) {
+            ifaces[i].send4_reopen = 0;
+            back++;
         }
     }
+    return back;
 }
 
 /* Rescan the interfaces; close and reopen every socket (joining the groups again) when the list
@@ -1768,6 +1785,7 @@ static void mdns_rescan_locked(mdnsd_t *mdnsd, int how)
     int old_count = mdnsd->iface_count;
     int count = mdns_scan_ifaces(scanned, MDNS_MAX_IFACES);
     int same = mdns_iface_lists_equal(scanned, count, mdnsd->ifaces, mdnsd->iface_count);
+    int back;
 
     if (same && !(how & MDNS_RESCAN_FORCE)) {
         return;
@@ -1781,8 +1799,10 @@ static void mdns_rescan_locked(mdnsd_t *mdnsd, int how)
     mdnsd->iface_count = count;
     mdns_send4_carry(mdnsd->ifaces, count, old, old_count);
     mdns_open_sockets_locked(mdnsd, same && (how & MDNS_RESCAN_QUIET));
-    mdns_send4_remark(mdnsd->ifaces, count);
-    if (!same || (how & MDNS_RESCAN_ANNOUNCE)) {
+    back = mdns_send4_remark(mdnsd->ifaces, count);
+    /* A forced rebuild announces only if a marked interface came back: one that fails for good
+     * does not announce on every retry. */
+    if (!same || ((how & MDNS_RESCAN_ANNOUNCE) && back)) {
         mdns_schedule_announce_locked(mdnsd);
     }
 }
@@ -1793,9 +1813,10 @@ static int mdns_send4_reopen_logged(int streak)
     return streak == 1 || streak % MDNS_REOPEN_LOG_EVERY == 0;
 }
 
-/* Before the thread's rescan: does an interface that a failed send or a failed rebuild marked
- * (mdns_send4_failed_locked, mdns_send4_remark) have its back-off run out? Then the rescan is forced, even when the list looks unchanged (a
- * flap that DHCP answered with the same address), so the bound send socket is reopened and the
+/* Before the thread's rescan: does an interface that a failed send or a failed open marked
+ * (mdns_send4_failed_locked, mdns_send4_remark) have its back-off run out? Then the rescan is
+ * forced, even when the list looks unchanged (a flap that DHCP answered with the same address),
+ * so the bound send socket is reopened and the
  * shared socket joins the group again. Counts it per interface and logs it (the first in a row
  * and every 10th, with the send counters, which a rebuild does not reset). Returns the
  * mdns_rescan_locked flags; 0 when nothing is due. */
@@ -2461,6 +2482,8 @@ int mdnsd_start(mdnsd_t *mdnsd)
     mdnsd->next_stats = mdns_now_ms() + MDNS_STATS_FIRST_MS;
     memset(mdnsd->stats, 0, sizeof(mdnsd->stats));
     mdnsd->send4_forced_at = 0;
+    mdns_send4_remark(mdnsd->ifaces, mdnsd->iface_count); /* a failed bind or join at start is retried */
+    mdns_send4_schedule_locked(mdnsd);
     mdns_schedule_announce_locked(mdnsd);
     mdnsd->announce_left = 0; /* mdnsd_announce starts the burst */
 
