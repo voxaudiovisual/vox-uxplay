@@ -10,8 +10,8 @@
  * PTR target and the SRV and TXT owners (RFC 6763 4.1), and the cache-flush bit; the Windows adapter rules (VPN, host-side
  * virtual switches, no default gateway, UXPLAY_MDNS_IF); the POSIX interface-name rules; the
  * per-record multicast rate limit; IPv4 multicast through the interface's own bound socket, the
- * send counters and the "stats" line (2026-12-16); a send error on a bound socket marks it for
- * reopen and brings the rescan forward, at most one forced reopen per 5 s (2026-12-16).
+ * send counters and the "stats" line (2026-12-16); a send error on a bound socket forces a full
+ * rescan, with a per-interface back-off, a log throttle and an announce gate (2026-12-16).
  */
 #include "../mdnsd.c"
 
@@ -465,27 +465,30 @@ static void test_open_send4(void)
 #endif
 
 /* A link flap with the same address leaves the interface list unchanged; a send error on the
- * bound socket must still get it reopened, by the thread, at most once per back-off. */
+ * bound socket must still force a full rescan, by the thread, backing off 5, 10, 20, 40, 60 s per
+ * interface while sends keep failing, starting over after a send works. */
 static void test_send4_forced_reopen(void)
 {
     mdnsd_t *m = airplay_responder("127.0.0.1", "255.0.0.0");
     mdns_iface_t *i = &m->ifaces[0];
     const uint64_t t0 = 1000000;
     mdns_packet_t pkt;
-    int stale = (int) socket(AF_INET, SOCK_DGRAM, 0);
     int bad = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    int own = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    int how;
 
     CHECK(mdns_send4_error_reopens(ERR_ADDRNOTAVAIL) && mdns_send4_error_reopens(ERR_NETDOWN),
           "address-not-available and network-down errors ask for a reopen");
     CHECK(!mdns_send4_error_reopens(ERR_OTHER) && !mdns_send4_error_reopens(0), "other errors do not");
 
-    i->send4_fd = stale;
+    i->send4_fd = own;
     i->send4_open = 1;
     m->next_rescan = t0 + MDNS_RESCAN_MS;
 
     mdns_send4_failed_locked(m, i, ERR_OTHER);
-    CHECK(!i->send4_reopen && !m->send4_reopen_wanted && m->next_rescan == t0 + MDNS_RESCAN_MS,
+    CHECK(!i->send4_reopen && m->next_rescan == t0 + MDNS_RESCAN_MS,
           "a non-matching send error marks nothing and leaves the rescan alone");
+    CHECK(mdns_send4_rescan_flags_locked(m, t0) == 0, "nothing marked: the rescan is not forced");
 
     /* A real failed send on the bound socket with a non-matching error (socket closed under it). */
     i->send4_fd = bad;
@@ -494,41 +497,74 @@ static void test_send4_forced_reopen(void)
     mdns_send_packet(m, i, FAM4, SEND_MULTICAST, NULL, 0, &pkt);
     CHECK(m->stats[FAM4].mcast.failed == 1 && !i->send4_reopen && m->next_rescan == t0 + MDNS_RESCAN_MS,
           "a bound send failing with a bad-socket error is counted failed but not marked");
-    i->send4_fd = stale;
+    i->send4_fd = own;
 
     mdns_send4_failed_locked(m, i, ERR_ADDRNOTAVAIL);
-    CHECK(i->send4_reopen == ERR_ADDRNOTAVAIL && m->send4_reopen_wanted, "address-not-available marks the interface");
-    CHECK(m->next_rescan == 0, "and forces the next rescan now");
+    CHECK(i->send4_reopen == ERR_ADDRNOTAVAIL && m->next_rescan == 0,
+          "address-not-available marks the interface and forces the next rescan now");
+    how = mdns_send4_rescan_flags_locked(m, t0);
+    CHECK(how == (MDNS_RESCAN_FORCE | MDNS_RESCAN_ANNOUNCE) && i->send4_streak == 1 && i->send4_reopens == 1,
+          "first forced rescan: full rebuild, logged (not quiet), announced");
 
-    CHECK(mdns_reopen_send4_locked(m, t0) <= 1 && m->send4_reopen_at == t0, "the thread reopens the marked socket");
-    if (i->send4_open) {
-        CHECK(!i->send4_reopen && !m->send4_reopen_wanted && m->send4_reopens == 1,
-              "reopened: a new bound socket, the mark cleared, one reopen counted");
-    } else {
-        printf("skip: cannot bind 127.0.0.1:5353 here; the mark stays for a retry\n");
-        CHECK(i->send4_reopen && m->send4_reopen_wanted, "a socket that will not reopen stays marked");
+    /* The rebuild replaces the list: the same interface keeps its back-off, not its mark. */
+    {
+        mdns_iface_t fresh = iface4("127.0.0.1", "255.0.0.0", 1);
+        mdns_iface_t moved = iface4("10.1.0.5", "255.255.255.0", 1);
+        mdns_send4_carry(&fresh, 1, i, 1);
+        mdns_send4_carry(&moved, 1, i, 1);
+        CHECK(fresh.send4_streak == 1 && fresh.send4_reopen_at == t0 && fresh.send4_reopens == 1 &&
+              !fresh.send4_reopen, "a rebuilt interface keeps its back-off and loses its mark");
+        CHECK(!moved.send4_streak && !moved.send4_reopens, "an interface with a new address starts over");
+        i->send4_reopen = 0;
     }
-    CHECK(m->stats[FAM4].mcast.failed == 1, "the send counters are not reset by a reopen");
+    CHECK(m->stats[FAM4].mcast.failed == 1, "the send counters are not reset by a forced rescan");
 
-    /* Fails again 1 s later: marked, but the rescan waits for the back-off. */
+    /* Fails again 1 s later: marked, but the rescan waits for the 5 s back-off. */
     m->next_rescan = t0 + 1000 + MDNS_RESCAN_MS;
     mdns_send4_failed_locked(m, i, ERR_NETDOWN);
-    CHECK(i->send4_reopen == ERR_NETDOWN && m->next_rescan == t0 + MDNS_REOPEN_BACKOFF_MS,
-          "a second error within the back-off: the rescan is due at the end of the back-off, not now");
+    CHECK(i->send4_reopen == ERR_NETDOWN && m->next_rescan == t0 + 5000,
+          "a second error within the back-off: the rescan is due at its end (5 s), not now");
+    CHECK(mdns_send4_rescan_flags_locked(m, t0 + 1000) == 0 && i->send4_streak == 1,
+          "within the back-off the rescan is not forced");
+    m->next_rescan = t0 + 1000 + MDNS_RESCAN_MS;
+    mdns_send4_schedule_locked(m);
+    CHECK(m->next_rescan == t0 + 5000, "and the next rescan stays due at the end of the back-off");
+    how = mdns_send4_rescan_flags_locked(m, t0 + 5000);
+    CHECK(how == (MDNS_RESCAN_FORCE | MDNS_RESCAN_QUIET) && i->send4_streak == 2,
+          "second in a row: forced, not logged (quiet), not announced (last forced rescan 5 s ago)");
+    i->send4_reopen = 0;
+
+    CHECK(mdns_send4_due(i) == t0 + 5000 + 10000, "then the back-off doubles to 10 s");
+    i->send4_streak = 3;
+    CHECK(mdns_send4_due(i) == i->send4_reopen_at + 20000, "third in a row: 20 s");
+    i->send4_streak = 4;
+    CHECK(mdns_send4_due(i) == i->send4_reopen_at + 40000, "fourth: 40 s");
+    i->send4_streak = 5;
+    CHECK(mdns_send4_due(i) == i->send4_reopen_at + 60000, "fifth: 60 s (the cap)");
+    i->send4_streak = 40;
+    CHECK(mdns_send4_due(i) == i->send4_reopen_at + 60000, "and 60 s from then on");
+
+    CHECK(mdns_send4_reopen_logged(1) && !mdns_send4_reopen_logged(2) && !mdns_send4_reopen_logged(9) &&
+          mdns_send4_reopen_logged(10) && mdns_send4_reopen_logged(20) && !mdns_send4_reopen_logged(21),
+          "logged: the first in a row, then every 10th");
+    i->send4_streak = 9;
+    i->send4_reopen = ERR_NETDOWN;
+    how = mdns_send4_rescan_flags_locked(m, i->send4_reopen_at + 60000);
+    CHECK(how == (MDNS_RESCAN_FORCE | MDNS_RESCAN_ANNOUNCE) && i->send4_streak == 10,
+          "the 10th in a row is logged, and announced (last forced rescan 60 s ago)");
+    i->send4_reopen = 0;
+
+    /* A bound multicast send that works starts the back-off over. */
     {
-        unsigned long reopens = m->send4_reopens;
-        CHECK(mdns_reopen_send4_locked(m, t0 + 1000) == 0 && m->send4_reopen_at == t0 &&
-              m->send4_reopens == reopens && i->send4_reopen,
-              "within the back-off the thread does not reopen; the mark stays");
-        CHECK(m->next_rescan <= t0 + MDNS_REOPEN_BACKOFF_MS, "and the rescan stays due at the end of the back-off");
-        mdns_reopen_send4_locked(m, t0 + MDNS_REOPEN_BACKOFF_MS);
-        CHECK(m->send4_reopen_at == t0 + MDNS_REOPEN_BACKOFF_MS, "after the back-off the thread reopens again");
+        unsigned long ok = m->stats[FAM4].mcast.ok;
+        mdns_send_packet(m, i, FAM4, SEND_MULTICAST, NULL, 0, &pkt);
+        CHECK(m->stats[FAM4].mcast.ok == ok + 1 ? i->send4_streak == 0 && mdns_send4_due(i) == 0
+                                                : i->send4_streak == 10,
+              "a bound send that works resets the back-off (first reopen at once again)");
     }
 
-    if (i->send4_open) {       /* the first reopen closed the stale socket */
-        CLOSESOCKET(i->send4_fd);
-        i->send4_open = 0;
-    }
+    i->send4_open = 0;
+    CLOSESOCKET(own);
     mdnsd_destroy(m);
 }
 
