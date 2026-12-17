@@ -8,7 +8,11 @@
  * Covers: the on-link rule for unicast replies (RFC 6762 section 11), including a full legacy
  * query through mdns_handle_packet over loopback; instance names with a space and an '@' in the
  * PTR target and the SRV and TXT owners (RFC 6763 4.1), and the cache-flush bit; the Windows adapter rules (VPN, host-side
- * virtual switches, no default gateway, UXPLAY_MDNS_IF); the POSIX interface-name rules.
+ * virtual switches, no default gateway, UXPLAY_MDNS_IF); the POSIX interface-name rules; the
+ * per-record multicast rate limit; IPv4 multicast through the interface's own bound socket, the
+ * send counters and the "stats" line (2026-12-16); a send error on a bound socket forces a full
+ * rescan, with a per-interface back-off, a log throttle and an announce gate; a rebuild that
+ * fails is retried, and so is a bind or join that fails at start (2026-12-16).
  */
 #include "../mdnsd.c"
 
@@ -311,6 +315,341 @@ static void test_instance_names(void)
     mdnsd_destroy(m);
 }
 
+/* A responder with _airplay._tcp registered and one IPv4 interface, for the send tests. */
+static mdnsd_t *airplay_responder(const char *iface_ip, const char *iface_mask)
+{
+    mdnsd_t *m = mdnsd_init("test-host.local");
+    mdnsd_service_t ap;
+    memset(&ap, 0, sizeof(ap));
+    snprintf(ap.type, sizeof(ap.type), "_airplay._tcp.local");
+    snprintf(ap.instance, sizeof(ap.instance), "Vox Showroom");
+    ap.port = 7000;
+    ap.registered = 1;
+    mdnsd_txt_add(&ap.txt, "deviceid", "00:e0:0f:00:63:f6");
+    mdnsd_set_services(m, &ap, NULL);
+    m->ifaces[0] = iface4(iface_ip, iface_mask, 1);
+    m->iface_count = 1;
+    return m;
+}
+
+/* A QM query (port 5353, to the group) for one record of "Vox Showroom._airplay._tcp.local",
+ * from an off-link sender so that no unicast copy goes anywhere. */
+static void qm_query(mdnsd_t *m, uint16_t qtype)
+{
+    unsigned char query[96];
+    size_t q = 0;
+    struct sockaddr_in from = v4("203.0.113.9", 5353);
+    mdns_recv_info_t info;
+
+    memset(query, 0, 12);
+    query[5] = 1;
+    q = 12;
+    memcpy(query + q, "\x0cVox Showroom\x08_airplay\x04_tcp\x05local\x00", 34); q += 34;
+    query[q++] = (unsigned char) (qtype >> 8); query[q++] = (unsigned char) qtype;
+    query[q++] = 0; query[q++] = 1;
+
+    memset(&info, 0, sizeof(info));
+    memcpy(&info.from, &from, sizeof(from));
+    info.from_len = sizeof(from);
+    info.ifindex = 1;
+    info.dst_known = 1;
+    info.dst_multicast = 1;
+    mdns_handle_packet(m, FAM4, query, q, &info);
+}
+
+/* RFC 6762 section 6: the one-second limit is per record. A TXT question right after an SRV
+ * answer still gets its multicast; the same SRV question again within the second does not. */
+static void test_rate_limit_per_record(void)
+{
+    mdnsd_t *m = airplay_responder("127.0.0.1", "255.0.0.0");
+    int tx = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    m->sock_fd[FAM4] = tx;
+
+    qm_query(m, DNS_TYPE_SRV);
+    CHECK(m->ifaces[0].last_multicast[FAM4][REC_SRV_AP] != 0, "QM SRV: the SRV record is multicast");
+    CHECK(m->ifaces[0].last_multicast[FAM4][REC_TXT_AP] == 0, "QM SRV: the TXT record is not marked as multicast");
+    CHECK(m->stats[FAM4].mcast.sent == 1, "QM SRV: one multicast packet");
+    qm_query(m, DNS_TYPE_TXT);
+    CHECK(m->ifaces[0].last_multicast[FAM4][REC_TXT_AP] != 0, "QM TXT in the same second: TXT is still multicast");
+    CHECK(m->stats[FAM4].mcast.sent == 2, "QM TXT in the same second: a second multicast packet");
+    qm_query(m, DNS_TYPE_SRV);
+    CHECK(m->stats[FAM4].mcast.sent == 2, "QM SRV again in the same second: no multicast (rate limit)");
+    CHECK(m->stats[FAM4].ucast.sent == 0, "off-link querier: no unicast copy");
+
+    m->sock_fd[FAM4] = -1;
+    CLOSESOCKET(tx);
+    mdnsd_destroy(m);
+}
+
+static int contains(const char *text, const char *part)
+{
+    return strstr(text, part) != NULL;
+}
+
+/* IPv4 multicast goes out of the interface's own socket when it has one, the shared socket
+ * otherwise; every send is counted and the stats line says which socket was used. */
+static void test_send_socket_and_stats(void)
+{
+    mdnsd_t *m = airplay_responder("127.0.0.1", "255.0.0.0");
+    int shared = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    int own = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    mdns_packet_t pkt;
+    char line[900];
+    struct sockaddr_in rx_addr = v4("127.0.0.1", 0);
+    socklen_t len = sizeof(rx_addr);
+    int rx = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    bind(rx, (struct sockaddr *) &rx_addr, sizeof(rx_addr));
+    getsockname(rx, (struct sockaddr *) &rx_addr, &len);
+
+    m->sock_fd[FAM4] = shared;
+    mdns_begin_packet(&pkt, 0, NULL, 0, 0);
+
+    mdns_send_packet(m, &m->ifaces[0], FAM4, SEND_MULTICAST, NULL, 0, &pkt);
+    CHECK(m->stats[FAM4].mcast.sent == 1, "multicast without an own socket is counted");
+    CHECK(contains(m->stats[FAM4].mcast_via, "\"test1\" from 127.0.0.1 (shared socket)"), "it went out the shared socket");
+
+    m->ifaces[0].send4_fd = own;
+    m->ifaces[0].send4_open = 1;
+    mdns_send_packet(m, &m->ifaces[0], FAM4, SEND_MULTICAST, NULL, 0, &pkt);
+    CHECK(m->stats[FAM4].mcast.sent == 2, "multicast with an own socket is counted");
+    CHECK(contains(m->stats[FAM4].mcast_via, "(bound socket)"), "it went out the interface's own socket");
+    CHECK(m->stats[FAM4].mcast.ok + m->stats[FAM4].mcast.failed == 2, "each multicast is ok or failed");
+
+    mdns_send_packet(m, &m->ifaces[0], FAM4, SEND_UNICAST, (struct sockaddr *) &rx_addr, sizeof(rx_addr), &pkt);
+    CHECK(m->stats[FAM4].ucast.sent == 1 && m->stats[FAM4].ucast.ok == 1, "a unicast reply over loopback is counted ok");
+
+    mdns_format_stats(m, FAM4, line, sizeof(line));
+    printf("      %s\n", line);
+    CHECK(!strncmp(line, "stats IPv4: multicast sent 2, ok ", 33) &&
+          contains(line, "; unicast sent 1, ok 1, failed 0; multicast via \"test1\" from 127.0.0.1 (bound socket); last error "),
+          "stats line format");
+    CHECK(!strchr(line, '\n') && !strchr(line, '\r'), "stats line is one line (no CR or LF from an error string)");
+    if (m->stats[FAM4].mcast.failed) {
+        CHECK(contains(line, "; last error ") && contains(line, ") on multicast via \"test1\""), "last error names the error and the interface");
+    }
+    mdns_format_stats(m, FAM6, line, sizeof(line));
+    CHECK(!strcmp(line, "stats IPv6: multicast sent 0, ok 0, failed 0; unicast sent 0, ok 0, failed 0; "
+                        "multicast via none; last error none"), "stats line with nothing sent");
+
+    m->ifaces[0].send4_open = 0;
+    m->sock_fd[FAM4] = -1;
+    CLOSESOCKET(own);
+    CLOSESOCKET(shared);
+    CLOSESOCKET(rx);
+    mdnsd_destroy(m);
+}
+
+/* The interface's own socket: bound to its address and port 5353. */
+static void test_open_send4(void)
+{
+    mdns_iface_t i = iface4("127.0.0.1", "255.0.0.0", 1);
+    struct sockaddr_in a;
+    socklen_t len = sizeof(a);
+    int fd = mdns_open_send4(&i);
+    if (fd < 0) {
+        printf("skip: cannot bind 127.0.0.1:5353 here (error %d)\n", -fd);
+        return;
+    }
+    getsockname(fd, (struct sockaddr *) &a, &len);
+    CHECK(a.sin_addr.s_addr == i.ipv4 && ntohs(a.sin_port) == MDNS_PORT, "own IPv4 socket is bound to the interface address, port 5353");
+    CLOSESOCKET(fd);
+}
+
+#ifdef WIN32
+#define ERR_ADDRNOTAVAIL WSAEADDRNOTAVAIL
+#define ERR_NETDOWN WSAENETDOWN
+#define ERR_OTHER WSAECONNRESET
+#else
+#define ERR_ADDRNOTAVAIL EADDRNOTAVAIL
+#define ERR_NETDOWN ENETDOWN
+#define ERR_OTHER ECONNRESET
+#endif
+
+/* A link flap with the same address leaves the interface list unchanged; a send error on the
+ * bound socket must still force a full rescan, by the thread, backing off 5, 10, 20, 40, 60 s per
+ * interface while sends keep failing, starting over after a send works. */
+static void test_send4_forced_reopen(void)
+{
+    mdnsd_t *m = airplay_responder("127.0.0.1", "255.0.0.0");
+    mdns_iface_t *i = &m->ifaces[0];
+    const uint64_t t0 = 1000000;
+    mdns_packet_t pkt;
+    int bad = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    int own = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    int how;
+
+    CHECK(mdns_send4_error_reopens(ERR_ADDRNOTAVAIL) && mdns_send4_error_reopens(ERR_NETDOWN),
+          "address-not-available and network-down errors ask for a reopen");
+    CHECK(!mdns_send4_error_reopens(ERR_OTHER) && !mdns_send4_error_reopens(0), "other errors do not");
+
+    i->send4_fd = own;
+    i->send4_open = 1;
+    m->next_rescan = t0 + MDNS_RESCAN_MS;
+
+    mdns_send4_failed_locked(m, i, ERR_OTHER);
+    CHECK(!i->send4_reopen && m->next_rescan == t0 + MDNS_RESCAN_MS,
+          "a non-matching send error marks nothing and leaves the rescan alone");
+    CHECK(mdns_send4_rescan_flags_locked(m, t0) == 0, "nothing marked: the rescan is not forced");
+
+    /* A real failed send on the bound socket with a non-matching error (socket closed under it). */
+    i->send4_fd = bad;
+    CLOSESOCKET(bad);
+    mdns_begin_packet(&pkt, 0, NULL, 0, 0);
+    mdns_send_packet(m, i, FAM4, SEND_MULTICAST, NULL, 0, &pkt);
+    CHECK(m->stats[FAM4].mcast.failed == 1 && !i->send4_reopen && m->next_rescan == t0 + MDNS_RESCAN_MS,
+          "a bound send failing with a bad-socket error is counted failed but not marked");
+    i->send4_fd = own;
+
+    mdns_send4_failed_locked(m, i, ERR_ADDRNOTAVAIL);
+    CHECK(i->send4_reopen == ERR_ADDRNOTAVAIL && m->next_rescan == 0,
+          "address-not-available marks the interface and forces the next rescan now");
+    how = mdns_send4_rescan_flags_locked(m, t0);
+    CHECK(how == (MDNS_RESCAN_FORCE | MDNS_RESCAN_ANNOUNCE) && i->send4_streak == 1 && i->send4_reopens == 1,
+          "first forced rescan: full rebuild, logged (not quiet), announced");
+
+    /* The rebuild replaces the list: the same interface keeps its back-off; its mark is cleared
+     * once its new sockets are open, and that counts as coming back (so the rebuild announces). */
+    {
+        mdns_iface_t fresh = iface4("127.0.0.1", "255.0.0.0", 1);
+        mdns_iface_t moved = iface4("10.1.0.5", "255.255.255.0", 1);
+        int back;
+        mdns_send4_carry(&fresh, 1, i, 1);
+        mdns_send4_carry(&moved, 1, i, 1);
+        back = mdns_send4_remark(&fresh, 1);
+        CHECK(fresh.send4_streak == 1 && fresh.send4_reopen_at == t0 && fresh.send4_reopens == 1 &&
+              !fresh.send4_reopen && back == 1,
+              "a rebuilt interface keeps its back-off; its new sockets opened, so it is back and unmarked");
+        CHECK(!moved.send4_streak && !moved.send4_reopens, "an interface with a new address starts over");
+        i->send4_reopen = 0;
+    }
+    CHECK(m->stats[FAM4].mcast.failed == 1, "the send counters are not reset by a forced rescan");
+
+    /* Fails again 1 s later: marked, but the rescan waits for the 5 s back-off. */
+    m->next_rescan = t0 + 1000 + MDNS_RESCAN_MS;
+    mdns_send4_failed_locked(m, i, ERR_NETDOWN);
+    CHECK(i->send4_reopen == ERR_NETDOWN && m->next_rescan == t0 + 5000,
+          "a second error within the back-off: the rescan is due at its end (5 s), not now");
+    CHECK(mdns_send4_rescan_flags_locked(m, t0 + 1000) == 0 && i->send4_streak == 1,
+          "within the back-off the rescan is not forced");
+    m->next_rescan = t0 + 1000 + MDNS_RESCAN_MS;
+    mdns_send4_schedule_locked(m);
+    CHECK(m->next_rescan == t0 + 5000, "and the next rescan stays due at the end of the back-off");
+    how = mdns_send4_rescan_flags_locked(m, t0 + 5000);
+    CHECK(how == (MDNS_RESCAN_FORCE | MDNS_RESCAN_QUIET) && i->send4_streak == 2,
+          "second in a row: forced, not logged (quiet), not announced (last forced rescan 5 s ago)");
+    i->send4_reopen = 0;
+
+    CHECK(mdns_send4_due(i) == t0 + 5000 + 10000, "then the back-off doubles to 10 s");
+    i->send4_streak = 3;
+    CHECK(mdns_send4_due(i) == i->send4_reopen_at + 20000, "third in a row: 20 s");
+    i->send4_streak = 4;
+    CHECK(mdns_send4_due(i) == i->send4_reopen_at + 40000, "fourth: 40 s");
+    i->send4_streak = 5;
+    CHECK(mdns_send4_due(i) == i->send4_reopen_at + 60000, "fifth: 60 s (the cap)");
+    i->send4_streak = 40;
+    CHECK(mdns_send4_due(i) == i->send4_reopen_at + 60000, "and 60 s from then on");
+
+    CHECK(mdns_send4_reopen_logged(1) && !mdns_send4_reopen_logged(2) && !mdns_send4_reopen_logged(9) &&
+          mdns_send4_reopen_logged(10) && mdns_send4_reopen_logged(20) && !mdns_send4_reopen_logged(21),
+          "logged: the first in a row, then every 10th");
+    i->send4_streak = 9;
+    i->send4_reopen = ERR_NETDOWN;
+    how = mdns_send4_rescan_flags_locked(m, i->send4_reopen_at + 60000);
+    CHECK(how == (MDNS_RESCAN_FORCE | MDNS_RESCAN_ANNOUNCE) && i->send4_streak == 10,
+          "the 10th in a row is logged, and announced (last forced rescan 60 s ago)");
+    i->send4_reopen = 0;
+
+    /* A bound multicast send that works starts the back-off over. */
+    {
+        unsigned long ok = m->stats[FAM4].mcast.ok;
+        mdns_send_packet(m, i, FAM4, SEND_MULTICAST, NULL, 0, &pkt);
+        CHECK(m->stats[FAM4].mcast.ok == ok + 1 ? i->send4_streak == 0 && mdns_send4_due(i) == 0
+                                                : i->send4_streak == 10,
+              "a bound send that works resets the back-off (first reopen at once again)");
+    }
+
+    i->send4_open = 0;
+    CLOSESOCKET(own);
+    mdnsd_destroy(m);
+}
+
+/* A forced rescan that runs while the link is still settling may fail to rejoin or to bind. The
+ * rebuild marks the interface again, so it is retried on its back-off and recovers when a later
+ * attempt works, even though the interface list never changed. */
+static void test_send4_failed_reopen_retried(void)
+{
+    mdnsd_t *m = airplay_responder("127.0.0.1", "255.0.0.0");
+    const uint64_t t0 = 2000000;
+    mdns_iface_t old, fresh;
+
+    /* A send error forced the first rescan at t0. */
+    m->ifaces[0].send4_reopen = ERR_NETDOWN;
+    CHECK(mdns_send4_rescan_flags_locked(m, t0) & MDNS_RESCAN_FORCE, "send error: first forced rescan");
+
+    /* That rebuild could not bind (or join): carried, opened with an error, marked again. */
+    old = m->ifaces[0];
+    fresh = iface4("127.0.0.1", "255.0.0.0", 1);
+    mdns_send4_carry(&fresh, 1, &old, 1);
+    fresh.open_error4 = ERR_ADDRNOTAVAIL;
+    CHECK(mdns_send4_remark(&fresh, 1) == 0, "nothing came back, so the forced rebuild does not announce");
+    m->ifaces[0] = fresh;
+    CHECK(fresh.send4_reopen == ERR_ADDRNOTAVAIL && fresh.send4_streak == 1,
+          "a rebuild that did not get the bound socket or the group marks the interface again");
+    m->next_rescan = t0 + MDNS_RESCAN_MS;
+    mdns_send4_schedule_locked(m);
+    CHECK(m->next_rescan == t0 + 5000, "the retry is due at the end of the back-off (5 s)");
+    CHECK(mdns_send4_rescan_flags_locked(m, t0 + 5000) & MDNS_RESCAN_FORCE && m->ifaces[0].send4_streak == 2,
+          "the retry is a forced rescan");
+
+    /* The retry works: nothing is marked and no early rescan is due. */
+    old = m->ifaces[0];
+    fresh = iface4("127.0.0.1", "255.0.0.0", 1);
+    mdns_send4_carry(&fresh, 1, &old, 1);
+    fresh.open_error4 = 0;
+    CHECK(mdns_send4_remark(&fresh, 1) == 1, "the retry works: the interface is back (the rebuild announces)");
+    m->ifaces[0] = fresh;
+    m->next_rescan = t0 + 5000 + MDNS_RESCAN_MS;
+    mdns_send4_schedule_locked(m);
+    CHECK(!fresh.send4_reopen && m->next_rescan == t0 + 5000 + MDNS_RESCAN_MS,
+          "a retry that works: not marked, back to the 30 s rescan");
+
+    /* A real open on an address this host does not have: no group or no bound socket, so marked. */
+    m->ifaces[0] = iface4("203.0.113.9", "255.255.255.0", 1);
+    m->ifaces[0].joined[FAM4] = 0;
+    mdns_open_sockets_locked(m, 1);
+    mdns_send4_remark(m->ifaces, m->iface_count);
+    CHECK(m->ifaces[0].open_error4 != 0 && m->ifaces[0].send4_reopen == m->ifaces[0].open_error4,
+          "opening on an address not on this host fails and marks the interface");
+    CHECK(!(m->ifaces[0].logged_state & MDNS_LOGGED_BOUND4), "its logged state says not bound");
+    mdns_close_sockets_locked(m);
+    mdnsd_destroy(m);
+}
+
+/* At start (mdnsd_start): a bind or join that failed is marked and retried at once, then on the
+ * normal back-off; an interface that opened fine is left alone. */
+static void test_send4_start_remark(void)
+{
+    mdnsd_t *m = airplay_responder("127.0.0.1", "255.0.0.0");
+    const uint64_t t0 = 3000000;
+
+    m->ifaces[1] = iface4("10.1.0.5", "255.255.255.0", 2);
+    m->iface_count = 2;
+    m->ifaces[0].open_error4 = ERR_ADDRNOTAVAIL;
+    m->next_rescan = t0 + MDNS_RESCAN_MS;
+    CHECK(mdns_send4_remark(m->ifaces, m->iface_count) == 0 && m->ifaces[0].send4_reopen == ERR_ADDRNOTAVAIL &&
+          !m->ifaces[1].send4_reopen, "start: the interface whose bind failed is marked, the other is not");
+    mdns_send4_schedule_locked(m);
+    CHECK(m->next_rescan == 0, "start: its first retry is due at once");
+    CHECK(mdns_send4_rescan_flags_locked(m, t0) & MDNS_RESCAN_FORCE, "start: the retry is a forced rescan");
+    mdnsd_destroy(m);
+
+#ifdef WIN32
+    CHECK(mdns_dad_usable(IpDadStatePreferred) && !mdns_dad_usable(IpDadStateTentative) &&
+          !mdns_dad_usable(IpDadStateDuplicate) && !mdns_dad_usable(IpDadStateDeprecated),
+          "Windows scan: only an address whose duplicate address detection finished (preferred) is used");
+#endif
+}
+
 int main(void)
 {
 #ifdef WIN32
@@ -322,6 +661,12 @@ int main(void)
     test_adapters();
     test_handle_packet();
     test_instance_names();
+    test_rate_limit_per_record();
+    test_send_socket_and_stats();
+    test_open_send4();
+    test_send4_forced_reopen();
+    test_send4_failed_reopen_retried();
+    test_send4_start_remark();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

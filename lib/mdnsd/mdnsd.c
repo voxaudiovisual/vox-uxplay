@@ -35,6 +35,39 @@
  *  UXPLAY_MDNS_IF (comma-separated interface names or IPv4 addresses) names
  *  them, interfaces with no default gateway; when set, UXPLAY_MDNS_IF limits
  *  the interfaces to the ones it names.
+ *
+ *  Modified by Vox Audio Visual, 2026-12-16 (vox-uxplay). On SAT-0003 none of
+ *  the responder's IPv4 multicast reached the LAN (0 of about 140 queries), while
+ *  the same box's Windows mDNS service multicast over IPv4 fine, and no send
+ *  error was ever reported. Apple's mDNSResponder ignores a unicast answer unless
+ *  it asked with QU in the last 2 s (mDNS.c, ExpectingUnicastResponseForRecord),
+ *  so the unicast copy below does not stand in for it. Now:
+ *  - IPv4 multicast goes out of a socket per interface, bound to that
+ *    interface's own address and port 5353, with IP_MULTICAST_IF set once.
+ *    If that bind fails it says so and uses the shared socket as before;
+ *    UXPLAY_MDNS_V4_SEND=shared forces the shared socket (for an A/B test).
+ *  - The one-second multicast limit and the QU "quarter TTL" check are kept
+ *    per record, as RFC 6762 section 6 says, not per service.
+ *  - Send counters per family (multicast and unicast: sent, ok, failed), the
+ *    socket and source the last multicast used, and the last send error, in a
+ *    "mdnsd: stats ..." line 15 s after start and then each minute they change.
+ *  - A link flap shorter than the 30 s rescan (cable replug, switch reboot) with
+ *    DHCP handing back the same address leaves the interface list unchanged, so
+ *    a bound socket the flap broke was never reopened. Now a multicast send on a
+ *    bound socket that fails with "address not available", "network down" or
+ *    "network/host unreachable" marks the interface and pulls the next rescan
+ *    forward; the mdnsd thread then forces a full rescan, so every socket is
+ *    reopened and the groups joined again (a flap may drop the membership too).
+ *    Per interface the forced rescans back off 5, 10, 20, 40, then every 60 s
+ *    while sends keep failing, and start again at 5 s after a send succeeds; a
+ *    "mdnsd: reopen ..." line is logged for the first and every 10th, and the
+ *    records are announced again only if the last forced rescan was 30 s ago.
+ *    A rebuild that leaves an interface's IPv4 group not joined, or without its
+ *    bound socket, marks it again, so it is retried on the same back-off (at
+ *    start too); a quiet rebuild still logs an interface whose state changed,
+ *    and announces only if a marked interface came back. On Windows an IPv4
+ *    address counts only once duplicate address detection has finished, so the
+ *    list changes (and is rebuilt) when an address settles.
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -77,6 +110,22 @@
 #define MDNS_REANNOUNCE_MS (20 * 60 * 1000)
 #define MDNS_RATE_LIMIT_MS 1000
 #define MDNS_ANNOUNCE_COUNT 3
+#define MDNS_STATS_FIRST_MS 15000
+#define MDNS_STATS_MS 60000
+#define MDNS_REOPEN_BACKOFF_MS 5000  /* first wait between forced rescans for one interface; doubles */
+#define MDNS_REOPEN_MAX_MS 60000     /* ... up to this */
+#define MDNS_REOPEN_LOG_EVERY 10     /* log the first forced rescan in a row, then every 10th */
+#define MDNS_REOPEN_ANNOUNCE_MS 30000 /* announce after a forced rescan only if the last was this long ago */
+
+/* How mdns_rescan_locked rebuilds. */
+#define MDNS_RESCAN_FORCE 1    /* rebuild every socket even when the interface list is unchanged */
+#define MDNS_RESCAN_ANNOUNCE 2 /* announce after a forced rebuild (a changed list always announces) */
+#define MDNS_RESCAN_QUIET 4    /* forced rebuild: log only failures and changes, not each interface */
+
+/* What an interface's log lines last said (mdns_iface_t.logged_state). */
+#define MDNS_LOGGED_JOINED4 1
+#define MDNS_LOGGED_JOINED6 2
+#define MDNS_LOGGED_BOUND4 4
 
 #define DNS_TYPE_A 1
 #define DNS_TYPE_PTR 12
@@ -112,9 +161,6 @@ enum {
 };
 #define REC_BIT(r) (1u << (r))
 
-/* Rate-limit groups: one per service, one for the host records. */
-enum { GROUP_AP, GROUP_RAOP, GROUP_HOST, GROUP_COUNT };
-
 enum { FAM4, FAM6 };
 
 typedef enum {
@@ -138,9 +184,32 @@ typedef struct {
     unsigned char ipv6[16];       /* link-local address */
     int has_ipv6;
     int joined[2];
-    uint64_t last_multicast[2][GROUP_COUNT];
+    uint64_t last_multicast[2][REC_COUNT]; /* per record (RFC 6762 section 6) */
     int send_error[2];            /* last send error logged, so it logs once */
+    int send4_open;               /* send4_fd is this interface's own IPv4 multicast socket */
+    int send4_fd;                 /* bound to ipv4:5353; only meaningful when send4_open */
+    int send4_reopen;             /* the send error that asks for a forced rescan; 0: none */
+    int send4_streak;             /* forced rescans for this interface since a send last worked */
+    uint64_t send4_reopen_at;     /* when the last of them ran */
+    unsigned long send4_reopens;  /* forced rescans for this interface since start */
+    int open_error4;              /* why the last open left IPv4 not joined or unbound; 0: it did not */
+    int logged_state;             /* MDNS_LOGGED_* as the last open logged them */
 } mdns_iface_t;
+
+/* Send counters for one kind of send (multicast or unicast) on one family. */
+typedef struct {
+    unsigned long sent;
+    unsigned long ok;
+    unsigned long failed;
+} mdns_counter_t;
+
+typedef struct {
+    mdns_counter_t mcast;
+    mdns_counter_t ucast;         /* unicast and legacy replies */
+    char mcast_via[192];          /* the last multicast: interface, source and socket */
+    char last_error[224];         /* the last failed send, "" when none */
+    unsigned long logged;         /* mcast.sent + ucast.sent when last logged */
+} mdns_send_stats_t;
 
 typedef struct {
     unsigned char bytes[MDNS_SEND_MAX];
@@ -174,6 +243,9 @@ struct mdnsd_s {
     uint64_t next_reannounce;
     int announce_left;
     int announce_interval;
+    mdns_send_stats_t stats[2];
+    uint64_t next_stats;
+    uint64_t send4_forced_at;     /* when the last forced rescan ran; 0: never */
 
     thread_handle_t thread;
     mutex_handle_t mutex;
@@ -187,7 +259,7 @@ struct mdnsd_s {
 /* One write per line: the main thread prints too, and Vox Cast parses stdout by line. */
 static void mdns_log(const char *format, ...)
 {
-    char line[512];
+    char line[1024];
     va_list args;
     int length = snprintf(line, sizeof(line), "mdnsd: ");
 
@@ -195,6 +267,15 @@ static void mdns_log(const char *format, ...)
     vsnprintf(line + length, sizeof(line) - (size_t) length - 1, format, args);
     va_end(args);
     length = (int) strlen(line);
+    /* One line, whatever the text holds: Windows error strings end in CR LF. */
+    while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r' || line[length - 1] == ' ')) {
+        line[--length] = '\0';
+    }
+    for (int i = 0; i < length; i++) {
+        if (line[i] == '\n' || line[i] == '\r') {
+            line[i] = ' ';
+        }
+    }
     line[length] = '\n';
     line[length + 1] = '\0';
     fputs(line, stdout);
@@ -489,10 +570,16 @@ static int mdns_service_slot(int rec)
     }
 }
 
-static int mdns_record_group(int rec)
+/* The TTL a record goes out with (legacy and goodbye aside): SRV and the host's
+ * records 120 s, the rest 4500 s, as in mdns_put_record. */
+static uint32_t mdns_record_ttl(int rec)
 {
-    int slot = mdns_service_slot(rec);
-    return slot == 0 ? GROUP_AP : slot == 1 ? GROUP_RAOP : GROUP_HOST;
+    switch (rec) {
+    case REC_SRV_AP: case REC_SRV_RAOP: case REC_A: case REC_AAAA: case REC_NSEC_HOST:
+        return MDNS_TTL_HOST;
+    default:
+        return MDNSD_TTL_SERVICE;
+    }
 }
 
 static const mdnsd_service_t *mdns_slot_service(const mdnsd_t *mdnsd, int slot)
@@ -665,16 +752,105 @@ static const char *mdns_family_name(int family)
     return family == FAM4 ? "IPv4" : "IPv6";
 }
 
+/* Count one send and keep what the stats line reports. */
+static void mdns_count_send(mdnsd_t *mdnsd, mdns_iface_t *iface, int family, mdns_send_mode_t mode,
+                            int bound, int error)
+{
+    mdns_send_stats_t *st = &mdnsd->stats[family];
+    mdns_counter_t *c = mode == SEND_MULTICAST ? &st->mcast : &st->ucast;
+
+    c->sent++;
+    if (error) {
+        char text[128];
+        size_t n;
+        snprintf(text, sizeof(text), "%s", SOCKET_ERROR_STRING(error));
+        n = strlen(text);
+        while (n > 0 && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == ' ' || text[n - 1] == '.')) {
+            text[--n] = '\0';
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (text[i] == '\r' || text[i] == '\n') {
+                text[i] = ' ';
+            }
+        }
+        c->failed++;
+        snprintf(st->last_error, sizeof(st->last_error), "%d (%s) on %s via \"%s\"", error, text,
+                 mode == SEND_MULTICAST ? "multicast" : "unicast", iface ? iface->name : "?");
+    } else {
+        c->ok++;
+    }
+    if (mode == SEND_MULTICAST && iface) {
+        if (family == FAM4) {
+            char addr[INET_ADDRSTRLEN] = "?";
+            struct in_addr in;
+            in.s_addr = iface->ipv4;
+            inet_ntop(AF_INET, &in, addr, sizeof(addr));
+            snprintf(st->mcast_via, sizeof(st->mcast_via), "\"%s\" from %s (%s socket)", iface->name, addr,
+                     bound ? "bound" : "shared");
+        } else {
+            snprintf(st->mcast_via, sizeof(st->mcast_via), "\"%s\" index %u (shared socket)", iface->name,
+                     iface->index6);
+        }
+    }
+}
+
+/* Does a failed send say the socket's address or link went away (so reopening may help)? */
+static int mdns_send4_error_reopens(int error)
+{
+#ifdef WIN32
+    return error == WSAEADDRNOTAVAIL || error == WSAENETUNREACH || error == WSAEHOSTUNREACH ||
+           error == WSAENETDOWN;
+#else
+    return error == EADDRNOTAVAIL || error == ENETUNREACH || error == EHOSTUNREACH || error == ENETDOWN;
+#endif
+}
+
+/* When this interface may next force a rescan: at once the first time, then 5, 10, 20, 40 and
+ * 60 s after the last one, for as long as its sends keep failing. */
+static uint64_t mdns_send4_due(const mdns_iface_t *iface)
+{
+    uint64_t wait;
+
+    if (!iface->send4_streak) {
+        return 0;
+    }
+    wait = (uint64_t) MDNS_REOPEN_BACKOFF_MS << (iface->send4_streak > 5 ? 4 : iface->send4_streak - 1);
+    if (wait > MDNS_REOPEN_MAX_MS) {
+        wait = MDNS_REOPEN_MAX_MS;
+    }
+    return iface->send4_reopen_at + wait;
+}
+
+/* A multicast send on this interface's bound socket failed. With an error that reopening may
+ * fix, mark the interface and bring the next rescan forward to the end of its back-off: the
+ * mdnsd thread forces the rescan there (mdns_send4_rescan_flags_locked), never the sending
+ * thread, so that select never sees a closed socket. Called with the mutex held. */
+static void mdns_send4_failed_locked(mdnsd_t *mdnsd, mdns_iface_t *iface, int error)
+{
+    uint64_t due;
+
+    if (!mdns_send4_error_reopens(error)) {
+        return;
+    }
+    iface->send4_reopen = error;
+    due = mdns_send4_due(iface);
+    if (due < mdnsd->next_rescan) {
+        mdnsd->next_rescan = due;
+    }
+}
+
 static void mdns_send_packet(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
                              mdns_send_mode_t mode, const struct sockaddr *to,
                              socklen_t to_len, const mdns_packet_t *packet)
 {
     int fd = mdnsd->sock_fd[family];
+    int bound = 0;
     struct sockaddr_in addr4;
     struct sockaddr_in6 addr6;
     int ret;
+    int error = 0;
 
-    if (fd == -1 || !packet->length) {
+    if (!packet->length) {
         return;
     }
 
@@ -682,22 +858,33 @@ static void mdns_send_packet(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
         if (!iface) {
             return;
         }
+        if (family == FAM4 && iface->send4_open) {
+            /* This interface's own socket, bound to its address: IP_MULTICAST_IF was set on it
+             * once, and the source address cannot be anything else. */
+            fd = iface->send4_fd;
+            bound = 1;
+        }
+        if (fd == -1) {
+            return;
+        }
         if (family == FAM4) {
-            struct in_addr ifaddr;
-            ifaddr.s_addr = iface->ipv4;
-            if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *) &ifaddr, sizeof(ifaddr)) != 0) {
-                int error = SOCKET_GET_ERROR();
-                int set = 0;
+            if (!bound) {
+                struct in_addr ifaddr;
+                ifaddr.s_addr = iface->ipv4;
+                if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *) &ifaddr, sizeof(ifaddr)) != 0) {
+                    int sock_error = SOCKET_GET_ERROR();
+                    int set = 0;
 #ifdef WIN32
-                /* Windows also takes the interface index, as 0.0.0.<index>. */
-                ifaddr.s_addr = htonl(iface->index4);
-                set = iface->index4 &&
-                      setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *) &ifaddr, sizeof(ifaddr)) == 0;
+                    /* Windows also takes the interface index, as 0.0.0.<index>. */
+                    ifaddr.s_addr = htonl(iface->index4);
+                    set = iface->index4 &&
+                          setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *) &ifaddr, sizeof(ifaddr)) == 0;
 #endif
-                if (!set && iface->send_error[family] != error) {
-                    mdns_log("IPv4 multicast interface \"%s\" not set: error %d (%s)", iface->name,
-                             error, SOCKET_ERROR_STRING(error));
-                    iface->send_error[family] = error;
+                    if (!set && iface->send_error[family] != sock_error) {
+                        mdns_log("IPv4 multicast interface \"%s\" not set: error %d (%s)", iface->name,
+                                 sock_error, SOCKET_ERROR_STRING(sock_error));
+                        iface->send_error[family] = sock_error;
+                    }
                 }
             }
             memset(&addr4, 0, sizeof(addr4));
@@ -722,13 +909,13 @@ static void mdns_send_packet(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
             to_len = sizeof(addr6);
         }
     }
-    if (!to) {
+    if (fd == -1 || !to) {
         return;
     }
 
     ret = (int) sendto(fd, (const char *) packet->bytes, (int) packet->length, 0, to, to_len);
     if (ret < 0) {
-        int error = SOCKET_GET_ERROR();
+        error = SOCKET_GET_ERROR();
         if (!iface || iface->send_error[family] != error) {
             mdns_log("%s send on \"%s\" failed: error %d (%s)", mdns_family_name(family),
                      iface ? iface->name : "?", error, SOCKET_ERROR_STRING(error));
@@ -736,9 +923,46 @@ static void mdns_send_packet(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
                 iface->send_error[family] = error;
             }
         }
-    } else if (iface && iface->send_error[family]) {
-        mdns_log("%s send on \"%s\" works again", mdns_family_name(family), iface->name);
-        iface->send_error[family] = 0;
+        if (bound) {
+            mdns_send4_failed_locked(mdnsd, iface, error);
+        }
+    } else {
+        if (iface && iface->send_error[family]) {
+            mdns_log("%s send on \"%s\" works again", mdns_family_name(family), iface->name);
+            iface->send_error[family] = 0;
+        }
+        if (bound) {
+            iface->send4_streak = 0; /* the back-off starts again at 5 s */
+        }
+    }
+    mdns_count_send(mdnsd, iface, family, mode, bound, error);
+}
+
+/* The "mdnsd: stats ..." text for one family (without the prefix). */
+static void mdns_format_stats(const mdnsd_t *mdnsd, int family, char *out, size_t out_len)
+{
+    const mdns_send_stats_t *st = &mdnsd->stats[family];
+    snprintf(out, out_len,
+             "stats %s: multicast sent %lu, ok %lu, failed %lu; unicast sent %lu, ok %lu, failed %lu; "
+             "multicast via %s; last error %s",
+             mdns_family_name(family), st->mcast.sent, st->mcast.ok, st->mcast.failed,
+             st->ucast.sent, st->ucast.ok, st->ucast.failed,
+             st->mcast_via[0] ? st->mcast_via : "none", st->last_error[0] ? st->last_error : "none");
+}
+
+/* Log each family's stats line if anything was sent since it was last logged. */
+static void mdns_log_stats_locked(mdnsd_t *mdnsd)
+{
+    for (int family = FAM4; family <= FAM6; family++) {
+        mdns_send_stats_t *st = &mdnsd->stats[family];
+        unsigned long total = st->mcast.sent + st->ucast.sent;
+        char line[900];
+        if (total == st->logged) {
+            continue;
+        }
+        st->logged = total;
+        mdns_format_stats(mdnsd, family, line, sizeof(line));
+        mdns_log("%s", line);
     }
 }
 
@@ -796,7 +1020,7 @@ static void mdns_emit(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
         }
         ancount++;
         if (mode == SEND_MULTICAST && iface) {
-            iface->last_multicast[family][mdns_record_group(rec)] = now;
+            iface->last_multicast[family][rec] = now;
         }
     }
     if (!ancount) {
@@ -1019,6 +1243,13 @@ static int mdns_source_on_link(int family, const mdns_iface_t *iface, const stru
 }
 
 #ifdef WIN32
+/* An address still in duplicate address detection (tentative), a duplicate or a deprecated one
+ * is left out, IPv4 and IPv6 alike: binding to it fails or the stack does not send from it. */
+static int mdns_dad_usable(IP_DAD_STATE state)
+{
+    return state == IpDadStatePreferred;
+}
+
 static int mdns_scan_ifaces(mdns_iface_t *out, int max)
 {
     ULONG buflen = 16384;
@@ -1063,7 +1294,7 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
 
         for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u; u = u->Next) {
             struct sockaddr *sa = u->Address.lpSockaddr;
-            if (!sa) {
+            if (!sa || !mdns_dad_usable(u->DadState)) {
                 continue;
             }
             if (sa->sa_family == AF_INET) {
@@ -1075,8 +1306,7 @@ static int mdns_scan_ifaces(mdns_iface_t *out, int max)
                 }
             } else if (sa->sa_family == AF_INET6 && a->Ipv6IfIndex) {
                 struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) sa;
-                if (!iface.has_ipv6 && IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) &&
-                    u->DadState == IpDadStatePreferred) {
+                if (!iface.has_ipv6 && IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
                     memcpy(iface.ipv6, &sin6->sin6_addr, 16);
                     iface.has_ipv6 = 1;
                 }
@@ -1324,6 +1554,65 @@ static int mdns_join(int fd, int family, const mdns_iface_t *iface)
     return 0;
 }
 
+/* Does UXPLAY_MDNS_V4_SEND ask for the shared socket (the pre-2026-12-16 way)? */
+static int mdns_v4_send_shared(void)
+{
+    const char *mode = getenv("UXPLAY_MDNS_V4_SEND");
+    return mode && !strcmp(mode, "shared");
+}
+
+/* This interface's own IPv4 multicast socket: bound to its address and port 5353 (so the source
+ * is that address and port, RFC 6762 section 6), IP_MULTICAST_IF set to that address once, TTL
+ * 255, loopback on as on the shared socket. Not joined to the group, so it receives only unicast
+ * sent to that address and port, which the thread answers like any query sent to us. Returns the
+ * socket, or the negated socket error. */
+static int mdns_open_send4(const mdns_iface_t *iface)
+{
+    struct sockaddr_in addr;
+    struct in_addr ifaddr;
+    int one = 1;
+#ifdef WIN32
+    DWORD mttl = 255;
+    DWORD loop = 1;
+    DWORD on = 1;
+#else
+    unsigned char mttl = 255;
+    unsigned char loop = 1;
+    int on = 1;
+#endif
+    int ttl = 255;
+    int fd = (int) socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int error;
+
+    if (fd == -1) {
+        return -SOCKET_GET_ERROR();
+    }
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *) &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char *) &one, sizeof(one));
+#endif
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(MDNS_PORT);
+    addr.sin_addr.s_addr = iface->ipv4;
+    ifaddr.s_addr = iface->ipv4;
+    if (bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == -1 ||
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *) &ifaddr, sizeof(ifaddr)) != 0) {
+        error = SOCKET_GET_ERROR();
+        CLOSESOCKET(fd);
+        return -(error ? error : 1);
+    }
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char *) &mttl, sizeof(mttl));
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *) &loop, sizeof(loop));
+    setsockopt(fd, IPPROTO_IP, IP_TTL, (const char *) &ttl, sizeof(ttl));
+#ifdef IP_PKTINFO
+    setsockopt(fd, IPPROTO_IP, IP_PKTINFO, (const char *) &on, sizeof(on));
+#else
+    (void) on;
+#endif
+    return fd;
+}
+
 static void mdns_close_sockets_locked(mdnsd_t *mdnsd)
 {
     for (int family = FAM4; family <= FAM6; family++) {
@@ -1332,11 +1621,18 @@ static void mdns_close_sockets_locked(mdnsd_t *mdnsd)
             mdnsd->sock_fd[family] = -1;
         }
     }
+    for (int i = 0; i < mdnsd->iface_count; i++) {
+        mdns_iface_t *iface = &mdnsd->ifaces[i];
+        if (iface->send4_open) {
+            CLOSESOCKET(iface->send4_fd);
+            iface->send4_open = 0;
+        }
+    }
 }
 
 /* Open both sockets and join the group on every interface. Returns 0 when the
  * IPv4 or the IPv6 socket is open, else the negated socket error. */
-static int mdns_open_sockets_locked(mdnsd_t *mdnsd)
+static int mdns_open_sockets_locked(mdnsd_t *mdnsd, int quiet)
 {
     int error = 0;
 
@@ -1360,20 +1656,27 @@ static int mdns_open_sockets_locked(mdnsd_t *mdnsd)
         char addr6[INET6_ADDRSTRLEN] = "-";
         const char *state[2] = { "no address", "no address" };
         char state_buf[2][48];
+        int joined_state;
 
+        iface->open_error4 = 0;
         for (int family = FAM4; family <= FAM6; family++) {
             int has = family == FAM4 ? iface->ipv4 != 0 : iface->has_ipv6;
-            iface->joined[family] = 0;
-            iface->send_error[family] = 0;
+            iface->joined[family] = 0; /* send_error is 0 in a scanned list, or carried over */
             if (!has) {
                 continue;
             }
             if (mdnsd->sock_fd[family] == -1) {
                 state[family] = "no socket";
+                if (family == FAM4) {
+                    iface->open_error4 = error ? -error : 1;
+                }
                 continue;
             }
             int join_error = mdns_join(mdnsd->sock_fd[family], family, iface);
             if (join_error) {
+                if (family == FAM4) {
+                    iface->open_error4 = join_error;
+                }
                 snprintf(state_buf[family], sizeof(state_buf[family]), "join failed, error %d", join_error);
                 state[family] = state_buf[family];
             } else {
@@ -1389,8 +1692,37 @@ static int mdns_open_sockets_locked(mdnsd_t *mdnsd)
         if (iface->has_ipv6) {
             inet_ntop(AF_INET6, iface->ipv6, addr6, sizeof(addr6));
         }
-        mdns_log("interface \"%s\" (index %u): IPv4 %s %s, IPv6 %s %s", iface->name, iface->index4,
-                 addr4, state[FAM4], addr6, state[FAM6]);
+        joined_state = (iface->joined[FAM4] ? MDNS_LOGGED_JOINED4 : 0) | (iface->joined[FAM6] ? MDNS_LOGGED_JOINED6 : 0);
+        if (!quiet || (iface->ipv4 && !iface->joined[FAM4]) || (iface->has_ipv6 && !iface->joined[FAM6]) ||
+            (iface->logged_state & (MDNS_LOGGED_JOINED4 | MDNS_LOGGED_JOINED6)) != joined_state) {
+            mdns_log("interface \"%s\" (index %u): IPv4 %s %s, IPv6 %s %s", iface->name, iface->index4,
+                     addr4, state[FAM4], addr6, state[FAM6]);
+        }
+
+        iface->send4_open = 0;
+        if (iface->joined[FAM4]) {
+            if (mdns_v4_send_shared()) {
+                if (!quiet) {
+                    mdns_log("IPv4 multicast on \"%s\" goes out the shared socket (UXPLAY_MDNS_V4_SEND=shared)",
+                             iface->name);
+                }
+            } else {
+                int fd = mdns_open_send4(iface);
+                if (fd >= 0) {
+                    iface->send4_fd = fd;
+                    iface->send4_open = 1;
+                    if (!quiet || !(iface->logged_state & MDNS_LOGGED_BOUND4)) {
+                        mdns_log("IPv4 multicast on \"%s\" goes out from %s:%d (bound socket)", iface->name,
+                                 addr4, MDNS_PORT);
+                    }
+                } else {
+                    iface->open_error4 = -fd;
+                    mdns_log("IPv4 multicast on \"%s\" cannot use a bound socket: error %d (%s); it goes out "
+                             "the shared socket", iface->name, -fd, SOCKET_ERROR_STRING(-fd));
+                }
+            }
+        }
+        iface->logged_state = joined_state | (iface->send4_open ? MDNS_LOGGED_BOUND4 : 0);
     }
     if (!mdnsd->iface_count) {
         mdns_log("no usable network interface yet; checking again every %d s", MDNS_RESCAN_MS / 1000);
@@ -1402,21 +1734,149 @@ static int mdns_open_sockets_locked(mdnsd_t *mdnsd)
     return 0;
 }
 
-static void mdns_rescan_locked(mdnsd_t *mdnsd, int force)
+/* Before a rebuilt list is opened: an interface with the same name and IPv4 address keeps its
+ * forced-rescan back-off, its last logged send error (so a forced rescan does not log the same
+ * failure again), what its lines last said (so a quiet rebuild logs only changes) and its mark,
+ * which mdns_send4_remark settles once the new sockets are open. */
+static void mdns_send4_carry(mdns_iface_t *ifaces, int count, const mdns_iface_t *old, int old_count)
+{
+    for (int i = 0; i < count; i++) {
+        for (int j = 0; j < old_count; j++) {
+            if (!strcmp(ifaces[i].name, old[j].name) && ifaces[i].ipv4 == old[j].ipv4) {
+                ifaces[i].send4_streak = old[j].send4_streak;
+                ifaces[i].send4_reopen_at = old[j].send4_reopen_at;
+                ifaces[i].send4_reopens = old[j].send4_reopens;
+                ifaces[i].send_error[FAM4] = old[j].send_error[FAM4];
+                ifaces[i].logged_state = old[j].logged_state;
+                ifaces[i].send4_reopen = old[j].send4_reopen; /* settled by mdns_send4_remark */
+                break;
+            }
+        }
+    }
+}
+
+/* After the sockets are opened (at start or in a rebuild): an interface with IPv4 that did not
+ * join the group, or did not get its bound socket (unless UXPLAY_MDNS_V4_SEND=shared), is marked
+ * (again), so it is retried on its own back-off rather than left so while the list looks
+ * unchanged; a marked one that did get them has its mark cleared. Returns how many marked
+ * interfaces came back. */
+static int mdns_send4_remark(mdns_iface_t *ifaces, int count)
+{
+    int back = 0;
+
+    for (int i = 0; i < count; i++) {
+        if (ifaces[i].ipv4 && ifaces[i].open_error4) {
+            ifaces[i].send4_reopen = ifaces[i].open_error4;
+        } else if (ifaces[i].send4_reopen) {
+            ifaces[i].send4_reopen = 0;
+            back++;
+        }
+    }
+    return back;
+}
+
+/* Rescan the interfaces; close and reopen every socket (joining the groups again) when the list
+ * changed or MDNS_RESCAN_FORCE is set. The mdnsd thread only, before it snapshots the sockets for
+ * select. */
+static void mdns_rescan_locked(mdnsd_t *mdnsd, int how)
 {
     mdns_iface_t scanned[MDNS_MAX_IFACES];
+    mdns_iface_t old[MDNS_MAX_IFACES];
+    int old_count = mdnsd->iface_count;
     int count = mdns_scan_ifaces(scanned, MDNS_MAX_IFACES);
+    int same = mdns_iface_lists_equal(scanned, count, mdnsd->ifaces, mdnsd->iface_count);
+    int back;
 
-    if (!force && mdns_iface_lists_equal(scanned, count, mdnsd->ifaces, mdnsd->iface_count)) {
+    if (same && !(how & MDNS_RESCAN_FORCE)) {
         return;
     }
-    if (!force) {
+    if (!same) {
         mdns_log("network interfaces changed");
     }
+    memcpy(old, mdnsd->ifaces, sizeof(old[0]) * (size_t) old_count);
+    mdns_close_sockets_locked(mdnsd); /* the old list's per-interface sockets go with it */
     memcpy(mdnsd->ifaces, scanned, sizeof(scanned[0]) * (size_t) count);
     mdnsd->iface_count = count;
-    mdns_open_sockets_locked(mdnsd);
-    mdns_schedule_announce_locked(mdnsd);
+    mdns_send4_carry(mdnsd->ifaces, count, old, old_count);
+    mdns_open_sockets_locked(mdnsd, same && (how & MDNS_RESCAN_QUIET));
+    back = mdns_send4_remark(mdnsd->ifaces, count);
+    /* A forced rebuild announces only if a marked interface came back: one that fails for good
+     * does not announce on every retry. */
+    if (!same || ((how & MDNS_RESCAN_ANNOUNCE) && back)) {
+        mdns_schedule_announce_locked(mdnsd);
+    }
+}
+
+/* Is this forced rescan, the streak-th in a row for an interface, one to log? */
+static int mdns_send4_reopen_logged(int streak)
+{
+    return streak == 1 || streak % MDNS_REOPEN_LOG_EVERY == 0;
+}
+
+/* Before the thread's rescan: does an interface that a failed send or a failed open marked
+ * (mdns_send4_failed_locked, mdns_send4_remark) have its back-off run out? Then the rescan is
+ * forced, even when the list looks unchanged (a flap that DHCP answered with the same address),
+ * so the bound send socket is reopened and the
+ * shared socket joins the group again. Counts it per interface and logs it (the first in a row
+ * and every 10th, with the send counters, which a rebuild does not reset). Returns the
+ * mdns_rescan_locked flags; 0 when nothing is due. */
+static int mdns_send4_rescan_flags_locked(mdnsd_t *mdnsd, uint64_t now)
+{
+    int how = 0;
+    int logged = 0;
+
+    for (int i = 0; i < mdnsd->iface_count; i++) {
+        mdns_iface_t *iface = &mdnsd->ifaces[i];
+        const mdns_counter_t *c = &mdnsd->stats[FAM4].mcast;
+        char addr4[INET_ADDRSTRLEN] = "?";
+        struct in_addr in;
+        uint64_t next_wait;
+
+        if (!iface->send4_reopen || now < mdns_send4_due(iface)) {
+            continue;
+        }
+        how |= MDNS_RESCAN_FORCE;
+        iface->send4_streak++;
+        iface->send4_reopen_at = now;
+        iface->send4_reopens++;
+        if (!mdns_send4_reopen_logged(iface->send4_streak)) {
+            continue;
+        }
+        logged = 1;
+        in.s_addr = iface->ipv4;
+        inet_ntop(AF_INET, &in, addr4, sizeof(addr4));
+        next_wait = mdns_send4_due(iface) - now;
+        mdns_log("reopen IPv4 \"%s\" from %s:%d: error %d (%s); reopening all sockets, %d in a row, "
+                 "%lu in all, next no sooner than %d s; multicast sent %lu, ok %lu, failed %lu",
+                 iface->name, addr4, MDNS_PORT, iface->send4_reopen, SOCKET_ERROR_STRING(iface->send4_reopen),
+                 iface->send4_streak, iface->send4_reopens, (int) (next_wait / 1000), c->sent, c->ok,
+                 c->failed);
+    }
+    if (!how) {
+        return 0;
+    }
+    if (!logged) {
+        how |= MDNS_RESCAN_QUIET;
+    }
+    if (!mdnsd->send4_forced_at || now - mdnsd->send4_forced_at >= MDNS_REOPEN_ANNOUNCE_MS) {
+        how |= MDNS_RESCAN_ANNOUNCE; /* RFC 6762 section 8.3, but not on every retry */
+    }
+    mdnsd->send4_forced_at = now;
+    return how;
+}
+
+/* After the rescan: bring next_rescan forward to the end of the back-off of any interface still
+ * marked (one whose back-off had not run out when nothing forced a rebuild). */
+static void mdns_send4_schedule_locked(mdnsd_t *mdnsd)
+{
+    for (int i = 0; i < mdnsd->iface_count; i++) {
+        if (mdnsd->ifaces[i].send4_reopen) {
+            uint64_t due = mdns_send4_due(&mdnsd->ifaces[i]);
+            if (due < mdnsd->next_rescan) {
+                mdnsd->next_rescan = due;
+            }
+        }
+    }
 }
 
 /* ------------------------------------------------------------------- input */
@@ -1429,10 +1889,9 @@ typedef struct {
     int dst_multicast;
 } mdns_recv_info_t;
 
-static int mdns_recv(mdnsd_t *mdnsd, int family, unsigned char *buffer, size_t buffer_len,
+static int mdns_recv(mdnsd_t *mdnsd, int fd, int family, unsigned char *buffer, size_t buffer_len,
                      mdns_recv_info_t *info)
 {
-    int fd = mdnsd->sock_fd[family];
     memset(info, 0, sizeof(*info));
     info->from_len = sizeof(info->from);
 
@@ -1479,6 +1938,7 @@ static int mdns_recv(mdnsd_t *mdnsd, int family, unsigned char *buffer, size_t b
 #else
     struct msghdr msg;
     struct iovec iov;
+    (void) mdnsd;
     union {
         struct cmsghdr align;
         char bytes[256];
@@ -1765,9 +2225,8 @@ static void mdns_handle_packet(mdnsd_t *mdnsd, int family, const unsigned char *
         mdns_emit(mdnsd, iface, family, SEND_UNICAST, (const struct sockaddr *) &info->from,
                   info->from_len, answers, additional, 0, 0, NULL, 0, 0);
         for (int rec = 0; rec < REC_COUNT; rec++) {
-            int group = mdns_record_group(rec);
-            uint64_t quarter = (group == GROUP_HOST ? MDNS_TTL_HOST : MDNSD_TTL_SERVICE) * 250u;
-            if ((answers & REC_BIT(rec)) && now - iface->last_multicast[family][group] > quarter) {
+            uint64_t quarter = (uint64_t) mdns_record_ttl(rec) * 250u;
+            if ((answers & REC_BIT(rec)) && now - iface->last_multicast[family][rec] > quarter) {
                 stale |= REC_BIT(rec);
             }
         }
@@ -1776,22 +2235,23 @@ static void mdns_handle_packet(mdnsd_t *mdnsd, int family, const unsigned char *
         }
         answers = stale;
     } else {
-        /* Multicast, at most once a second per record group (RFC 6762 6). */
+        /* Multicast, at most once a second per record (RFC 6762 6). */
         int unicast_copy = on_link;
         if (unicast_copy) {
             /* A QM question from an on-link querier on port 5353 also gets its answer by
-             * unicast, before the rate limit. On SAT-0003 (Windows 11) the responder's IPv4
-             * multicast never reached the LAN while its unicast replies did, so Macs and
-             * iPhones that asked with QM saw nothing; Apple's mDNSResponder accepts a
-             * unicast response from a source on its own subnet. RFC 6762 section 6 still
-             * gets its multicast answer below. */
+             * unicast, before the rate limit. This helps queriers that take any on-link
+             * unicast answer. It does NOT help Apple devices: mDNSResponder keeps a unicast
+             * answer only within 2 s of its own QU query for that record (mDNS.c,
+             * ExpectingUnicastResponseForRecord), and its retries and cache refreshes are
+             * QM. Apple devices need the multicast answer below. */
             mdns_emit(mdnsd, iface, family, SEND_UNICAST, (const struct sockaddr *) &info->from,
                       info->from_len, answers, additional, 0, 0, NULL, 0, 0);
         }
         for (int rec = 0; rec < REC_COUNT; rec++) {
-            int group = mdns_record_group(rec);
-            if ((answers & REC_BIT(rec)) && iface->last_multicast[family][group] &&
-                now - iface->last_multicast[family][group] < MDNS_RATE_LIMIT_MS) {
+            /* Per record (RFC 6762 section 6): an answer multicast for one record never
+             * holds back a different record asked for in the next second. */
+            if ((answers & REC_BIT(rec)) && iface->last_multicast[family][rec] &&
+                now - iface->last_multicast[family][rec] < MDNS_RATE_LIMIT_MS) {
                 answers &= ~REC_BIT(rec);
             }
         }
@@ -1816,6 +2276,17 @@ static void mdns_sleep_ms(unsigned int ms)
 #endif
 }
 
+/* Is fd still the bound IPv4 socket of one of our interfaces? */
+static int mdns_is_send4_fd(const mdnsd_t *mdnsd, int fd)
+{
+    for (int i = 0; i < mdnsd->iface_count; i++) {
+        if (mdnsd->ifaces[i].send4_open && mdnsd->ifaces[i].send4_fd == fd) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static THREAD_RETVAL mdns_thread(void *arg)
 {
     mdnsd_t *mdnsd = arg;
@@ -1825,6 +2296,8 @@ static THREAD_RETVAL mdns_thread(void *arg)
         fd_set rfds;
         struct timeval tv;
         int fds[2];
+        int send4[MDNS_MAX_IFACES];
+        int send4_count = 0;
         int max_fd = -1;
         int ret;
         uint64_t now;
@@ -1836,8 +2309,9 @@ static THREAD_RETVAL mdns_thread(void *arg)
         }
         now = mdns_now_ms();
         if (now >= mdnsd->next_rescan) {
-            mdns_rescan_locked(mdnsd, 0);
+            mdns_rescan_locked(mdnsd, mdns_send4_rescan_flags_locked(mdnsd, now));
             mdnsd->next_rescan = now + MDNS_RESCAN_MS;
+            mdns_send4_schedule_locked(mdnsd); /* may bring it forward again */
         }
         if (now >= mdnsd->next_reannounce) {
             mdns_schedule_announce_locked(mdnsd);
@@ -1849,11 +2323,20 @@ static THREAD_RETVAL mdns_thread(void *arg)
             mdnsd->next_announce = now + (uint64_t) mdnsd->announce_interval;
             mdnsd->announce_interval *= 2;
         }
+        if (now >= mdnsd->next_stats) {
+            mdns_log_stats_locked(mdnsd);
+            mdnsd->next_stats = now + MDNS_STATS_MS;
+        }
         fds[FAM4] = mdnsd->sock_fd[FAM4];
         fds[FAM6] = mdnsd->sock_fd[FAM6];
+        for (int i = 0; i < mdnsd->iface_count; i++) {
+            if (mdnsd->ifaces[i].send4_open) {
+                send4[send4_count++] = mdnsd->ifaces[i].send4_fd;
+            }
+        }
         MUTEX_UNLOCK(mdnsd->mutex);
 
-        if (fds[FAM4] == -1 && fds[FAM6] == -1) {
+        if (fds[FAM4] == -1 && fds[FAM6] == -1 && !send4_count) {
             mdns_sleep_ms(250);
             continue;
         }
@@ -1864,6 +2347,12 @@ static THREAD_RETVAL mdns_thread(void *arg)
                 if (fds[family] > max_fd) {
                     max_fd = fds[family];
                 }
+            }
+        }
+        for (int i = 0; i < send4_count; i++) {
+            FD_SET(send4[i], &rfds);
+            if (send4[i] > max_fd) {
+                max_fd = send4[i];
             }
         }
         tv.tv_sec = 0;
@@ -1880,9 +2369,27 @@ static THREAD_RETVAL mdns_thread(void *arg)
             }
             MUTEX_LOCK(mdnsd->mutex);
             if (mdnsd->running && mdnsd->sock_fd[family] == fds[family]) {
-                received = mdns_recv(mdnsd, family, buffer, sizeof(buffer), &info);
+                received = mdns_recv(mdnsd, fds[family], family, buffer, sizeof(buffer), &info);
                 if (received > 0) {
                     mdns_handle_packet(mdnsd, family, buffer, (size_t) received, &info);
+                }
+            }
+            MUTEX_UNLOCK(mdnsd->mutex);
+        }
+        for (int i = 0; i < send4_count; i++) {
+            mdns_recv_info_t info;
+            int received;
+            if (!FD_ISSET(send4[i], &rfds)) {
+                continue;
+            }
+            MUTEX_LOCK(mdnsd->mutex);
+            if (mdnsd->running && mdns_is_send4_fd(mdnsd, send4[i])) {
+                /* Unicast to this interface's address and port 5353 lands here (the more
+                 * specific bind wins): answer it as a query sent to us. A multicast copy, if the
+                 * stack delivers one, is left to the shared socket, which joined the group. */
+                received = mdns_recv(mdnsd, send4[i], FAM4, buffer, sizeof(buffer), &info);
+                if (received > 0 && !(info.dst_known && info.dst_multicast)) {
+                    mdns_handle_packet(mdnsd, FAM4, buffer, (size_t) received, &info);
                 }
             }
             MUTEX_UNLOCK(mdnsd->mutex);
@@ -1965,13 +2472,18 @@ int mdnsd_start(mdnsd_t *mdnsd)
 
     mdns_log("host name %s.local", mdnsd->host_label);
     mdnsd->iface_count = mdns_scan_ifaces(mdnsd->ifaces, MDNS_MAX_IFACES);
-    ret = mdns_open_sockets_locked(mdnsd);
+    ret = mdns_open_sockets_locked(mdnsd, 0);
     if (ret) {
         mdns_close_sockets_locked(mdnsd);
         MUTEX_UNLOCK(mdnsd->mutex);
         return ret;
     }
     mdnsd->next_rescan = mdns_now_ms() + MDNS_RESCAN_MS;
+    mdnsd->next_stats = mdns_now_ms() + MDNS_STATS_FIRST_MS;
+    memset(mdnsd->stats, 0, sizeof(mdnsd->stats));
+    mdnsd->send4_forced_at = 0;
+    mdns_send4_remark(mdnsd->ifaces, mdnsd->iface_count); /* a failed bind or join at start is retried */
+    mdns_send4_schedule_locked(mdnsd);
     mdns_schedule_announce_locked(mdnsd);
     mdnsd->announce_left = 0; /* mdnsd_announce starts the burst */
 
