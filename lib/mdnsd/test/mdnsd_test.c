@@ -825,6 +825,21 @@ static void test_nsec_encoding(void)
           "legacy host NSEC: TTL 10, no cache-flush bit");
     {
         mdns_packet_t pkt;
+        mdns_record_ctx_t ctx;
+        mdns_name_t owner;
+        uint16_t type, klass, rdlength;
+        uint32_t ttl = 1;
+        size_t rdata, off = 12;
+        ctx.iface = &both;
+        ctx.mode = SEND_MULTICAST;
+        ctx.goodbye = 1;
+        mdns_begin_packet(&pkt, 0, NULL, 0, 0);
+        CHECK(!mdns_put_record(m, &pkt, REC_NSEC_AP, &ctx) &&
+              !read_rr(pkt.bytes, pkt.length, &off, &owner, &type, &klass, &ttl, &rdata, &rdlength) &&
+              type == DNS_TYPE_NSEC && ttl == 0, "goodbye: the instance NSEC goes out with TTL 0");
+    }
+    {
+        mdns_packet_t pkt;
         mdns_name_t owner;
         uint16_t type, klass, rdlength;
         uint32_t ttl;

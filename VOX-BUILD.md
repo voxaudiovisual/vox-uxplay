@@ -266,7 +266,8 @@ for a type it does not have. The responder now:
   (PTR, SRV, TXT) or the host, whichever family the answer goes out on;
 - adds the host's NSEC (RFC 6762 section 6.1, listing A and AAAA, or only the family it has) to every
   such answer, and the instance's NSEC (listing SRV and TXT) to every answer about an instance;
-- announces both address records on each family, with the NSECs in the additional section;
+- announces both address records on each family, with the NSECs in the additional section, and
+  withdraws an instance's NSEC (TTL 0) with its PTR, SRV and TXT in a goodbye;
 - writes additional records in the order SRV, TXT, A, AAAA, NSEC, so that a full packet drops the
   NSECs first.
 

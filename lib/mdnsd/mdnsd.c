@@ -2617,9 +2617,10 @@ void mdnsd_goodbye(mdnsd_t *mdnsd, const mdnsd_service_t *service)
     MUTEX_LOCK(mdnsd->mutex);
     slot = !strcmp(service->type, mdnsd->raop.type) && strcmp(service->type, mdnsd->airplay.type) ? 1 : 0;
     if (mdns_slot_service(mdnsd, slot)->registered) {
+        /* The instance's NSEC goes too (TTL 0), so no cache keeps saying it has SRV and TXT. */
         records = slot == 0 ?
-            REC_BIT(REC_PTR_AP) | REC_BIT(REC_SRV_AP) | REC_BIT(REC_TXT_AP) :
-            REC_BIT(REC_PTR_RAOP) | REC_BIT(REC_SRV_RAOP) | REC_BIT(REC_TXT_RAOP);
+            REC_BIT(REC_PTR_AP) | REC_BIT(REC_SRV_AP) | REC_BIT(REC_TXT_AP) | REC_BIT(REC_NSEC_AP) :
+            REC_BIT(REC_PTR_RAOP) | REC_BIT(REC_SRV_RAOP) | REC_BIT(REC_TXT_RAOP) | REC_BIT(REC_NSEC_RAOP);
         for (int i = 0; i < mdnsd->iface_count; i++) {
             for (int family = FAM4; family <= FAM6; family++) {
                 if (mdnsd->ifaces[i].joined[family]) {
