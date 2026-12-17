@@ -51,6 +51,10 @@ env:
   UXPLAY_174_DEV_SHA: bdd15cc96fe526a55108ca9138e08ed79378d20d
   # dns_sd.h from Apple's open-source mDNSResponder (3-clause BSD), tag mDNSResponder-2881.120.11.
   DNSSD_H_URL: https://raw.githubusercontent.com/apple-oss-distributions/mDNSResponder/641cdf73ef46e1824895cbc44ad8ac7647da2479/mDNSShared/dns_sd.h
+  # Intel Software Development Emulator, from Intel's download page for SDE
+  # (intel.com/content/www/us/en/download/684897). The link is a plain download, no click-through.
+  SDE_URL: https://downloadmirror.intel.com/934942/sde-external-10.17.0-2026-12-02-win.tar.xz
+  SDE_SHA256: 5a05e671bee9fbc9fd834078d014ff63f97915e13eab4d42ae8ba2c99dfe6f82
   DNSSD_H_SHA256: 5d0ca50f207f6eb02e09d743f9b65d2ade65e8f81862dcd3703845b4fe87a9c1
 
 jobs:
@@ -158,7 +162,7 @@ jobs:
         working-directory: src
         run: ninja -C build
 
-      - name: CPU baseline (no AVX, AVX2 or AVX-512 in uxplay.exe or any DLL we build)
+      - name: CPU baseline (no AVX, AVX2, AVX-512 or x86-64-v3 extras in uxplay.exe or any DLL we build)
         run: |
           set -euo pipefail
           mapfile -t own < <(find src/build -iname '*.dll' | sort)
@@ -190,6 +194,23 @@ jobs:
         run: |
           $root = Resolve-Path "dist/vox-uxplay-$env:BUILD_NAME-win-x64"
           & "vox-ci/vox/smoke-windows.ps1" -Root $root -Mdns $env:MDNS
+
+      - name: Pre-AVX CPU check (bundled uxplay.exe and DLLs under Intel SDE, Nehalem)
+        env:
+          BUILD_NAME: ${{ matrix.name }}
+          MDNS: ${{ matrix.mdns }}
+        run: |
+          set -euo pipefail
+          sdedir="$(cygpath -u "$RUNNER_TEMP")/sde"
+          mkdir -p "$sdedir"
+          curl -fsSL --retry 3 "$SDE_URL" -o "$RUNNER_TEMP/sde.tar.xz"
+          echo "$SDE_SHA256  $RUNNER_TEMP/sde.tar.xz" | sha256sum -c -
+          tar -xJf "$(cygpath -u "$RUNNER_TEMP")/sde.tar.xz" -C "$sdedir" --strip-components=1
+          ls "$sdedir" | head -20
+          sde="$(cygpath -w "$sdedir/sde.exe")"
+          root="$(cygpath -w "$PWD/dist/vox-uxplay-$BUILD_NAME-win-x64")"
+          # Run from a clean PowerShell so the MSYS2 PATH cannot supply a DLL the bundle lacks.
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$PWD/vox-ci/vox/sde-check.ps1")" -Root "$root" -Sde "$sde" -Mdns "$MDNS"
 
       - name: Corresponding source zip (every package in MANIFEST.txt, the UxPlay commit, the build scripts)
         env:
