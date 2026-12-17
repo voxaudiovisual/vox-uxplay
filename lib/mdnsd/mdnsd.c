@@ -68,6 +68,19 @@
  *    and announces only if a marked interface came back. On Windows an IPv4
  *    address counts only once duplicate address detection has finished, so the
  *    list changes (and is rebuilt) when an address settles.
+ *
+ *  Modified by Vox Audio Visual, 2026-12-17 (vox-uxplay). With IPv4 multicast on
+ *  the wire, an iPhone or Mac on Wi-Fi still took about 6 s from tap to connect
+ *  on SAT-0003, against about 2 s for the MAXHUB beside it. The MAXHUB answers
+ *  every query, on IPv4 and on IPv6, with A, AAAA and NSEC records; this responder
+ *  sent only A over IPv4, only AAAA over IPv6, and NSEC only to a question for a
+ *  type it lacks. Now every answer about a service instance or the host carries,
+ *  in the additional section, both the A and the AAAA record of the interface
+ *  (whichever family the reply goes out on), the host's NSEC listing the address
+ *  types it has, and, for an instance, that instance's NSEC listing SRV and TXT
+ *  (RFC 6762 section 6.1). Announcements carry both address records and the NSECs.
+ *  Additional records are written SRV, TXT, A, AAAA, then NSEC, so that if a
+ *  packet is full the NSECs are what is left out.
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -726,23 +739,27 @@ static int mdns_put_record(const mdnsd_t *mdnsd, mdns_packet_t *packet, int rec,
     return 0;
 }
 
-/* The address records (and an NSEC for a missing family) that go with a
- * response on this interface and family. Each family carries its own
- * address only: AirPlay clients that see both open two connections. */
-static unsigned int mdns_host_records(const mdns_iface_t *iface, int family)
+/* The host's records that go with any answer about this service or host, on either family:
+ * its A and its AAAA (both, whichever family the reply goes out on, so that one packet is
+ * enough to reach the receiver) and the NSEC that says those are all the types the host has
+ * (RFC 6762 section 6.1). An Apple resolver asks for A and AAAA together; with both and the
+ * NSEC in one packet it has its answer, from either family, without asking again. */
+static unsigned int mdns_host_records(const mdns_iface_t *iface)
 {
     unsigned int set = 0;
     if (!iface) {
         return 0;
     }
-    if (family == FAM4) {
-        if (iface->ipv4) set |= REC_BIT(REC_A);
-        if (!iface->has_ipv6) set |= REC_BIT(REC_NSEC_HOST);
-    } else {
-        if (iface->has_ipv6) set |= REC_BIT(REC_AAAA);
-        if (!iface->ipv4) set |= REC_BIT(REC_NSEC_HOST);
-    }
+    if (iface->ipv4) set |= REC_BIT(REC_A);
+    if (iface->has_ipv6) set |= REC_BIT(REC_AAAA);
+    set |= REC_BIT(REC_NSEC_HOST);
     return set;
+}
+
+/* The NSEC for a service instance: it has SRV and TXT only (RFC 6762 section 6.1). */
+static unsigned int mdns_instance_nsec(int slot)
+{
+    return REC_BIT(slot == 0 ? REC_NSEC_AP : REC_NSEC_RAOP);
 }
 
 /* ----------------------------------------------------------------- sending */
@@ -1027,7 +1044,15 @@ static void mdns_emit(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
         return;
     }
 
-    for (int rec = 0; rec < REC_COUNT; rec++) {
+    /* Additional records by how much the querier needs them: if they do not all fit, the
+     * NSEC records are the ones left out. */
+    static const int additional_order[REC_COUNT] = {
+        REC_SRV_AP, REC_SRV_RAOP, REC_TXT_AP, REC_TXT_RAOP, REC_A, REC_AAAA,
+        REC_NSEC_HOST, REC_NSEC_AP, REC_NSEC_RAOP,
+        REC_ENUM_AP, REC_ENUM_RAOP, REC_PTR_AP, REC_PTR_RAOP
+    };
+    for (int k = 0; k < REC_COUNT; k++) {
+        int rec = additional_order[k];
         if (!(additional & REC_BIT(rec)) || !mdns_record_available(mdnsd, rec, iface)) {
             continue;
         }
@@ -1056,6 +1081,15 @@ static unsigned int mdns_all_service_records(const mdnsd_t *mdnsd)
     return set;
 }
 
+/* The NSEC records an announcement carries: the host's, and each registered instance's. */
+static unsigned int mdns_announce_nsec(const mdnsd_t *mdnsd, const mdns_iface_t *iface)
+{
+    unsigned int set = mdns_host_records(iface) & REC_BIT(REC_NSEC_HOST);
+    if (mdnsd->airplay.registered) set |= mdns_instance_nsec(0);
+    if (mdnsd->raop.registered) set |= mdns_instance_nsec(1);
+    return set;
+}
+
 static void mdns_announce_all_locked(mdnsd_t *mdnsd)
 {
     unsigned int services = mdns_all_service_records(mdnsd);
@@ -1068,8 +1102,10 @@ static void mdns_announce_all_locked(mdnsd_t *mdnsd)
             if (!iface->joined[family]) {
                 continue;
             }
+            /* Both address records on each family; the NSECs go in the additional section. */
             mdns_emit(mdnsd, iface, family, SEND_MULTICAST, NULL, 0,
-                      services | mdns_host_records(iface, family), 0, 0, 0, NULL, 0, 0);
+                      services | (mdns_host_records(iface) & ~REC_BIT(REC_NSEC_HOST)),
+                      mdns_announce_nsec(mdnsd, iface), 0, 0, NULL, 0, 0);
         }
     }
 }
@@ -2054,14 +2090,14 @@ static void mdns_answer_question(const mdnsd_t *mdnsd, const mdns_name_t *name, 
             *answers |= REC_BIT(enum_rec[slot]);
         }
         if (mdns_name_equal(name, &mdnsd->type_name[slot]) && mdns_type_matches(qtype, DNS_TYPE_PTR)) {
+            /* RFC 6763 section 12.1, plus both address families and the NSECs (RFC 6762 6.1). */
             *answers |= REC_BIT(ptr_rec[slot]);
             *additional |= REC_BIT(srv_rec[slot]) | REC_BIT(txt_rec[slot]) |
-                           mdns_host_records(iface, family);
+                           mdns_instance_nsec(slot) | mdns_host_records(iface);
         }
         if (mdns_name_equal(name, &mdnsd->instance_name[slot])) {
             if (mdns_type_matches(qtype, DNS_TYPE_SRV)) {
                 *answers |= REC_BIT(srv_rec[slot]);
-                *additional |= mdns_host_records(iface, family);
             }
             if (mdns_type_matches(qtype, DNS_TYPE_TXT)) {
                 *answers |= REC_BIT(txt_rec[slot]);
@@ -2069,6 +2105,8 @@ static void mdns_answer_question(const mdnsd_t *mdnsd, const mdns_name_t *name, 
             if (qtype != DNS_TYPE_SRV && qtype != DNS_TYPE_TXT && qtype != DNS_TYPE_ANY) {
                 *answers |= REC_BIT(nsec_rec[slot]);
             }
+            /* Any answer about the instance: the host's addresses, both families, and the NSECs. */
+            *additional |= mdns_instance_nsec(slot) | mdns_host_records(iface);
         }
     }
 
@@ -2082,10 +2120,11 @@ static void mdns_answer_question(const mdnsd_t *mdnsd, const mdns_name_t *name, 
         if ((qtype == DNS_TYPE_A && !iface->ipv4) || (qtype == DNS_TYPE_AAAA && !iface->has_ipv6) ||
             (qtype != DNS_TYPE_A && qtype != DNS_TYPE_AAAA && qtype != DNS_TYPE_ANY)) {
             *answers |= REC_BIT(REC_NSEC_HOST);
-        } else {
-            *additional |= mdns_host_records(iface, family);
         }
+        /* The other family's address and the NSEC, whichever family asked. */
+        *additional |= mdns_host_records(iface);
     }
+    (void) family;
 }
 
 /* Known-answer suppression (RFC 6762 7.1) for the shared PTR records. */

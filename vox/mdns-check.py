@@ -11,6 +11,10 @@ Asks the way iOS and other clients do and checks every answer:
      ID, the question echoed, every TTL at most 10 and no cache-flush bit.
   3. A browse that lists the receiver's PTR as a known answer gets no PTR back (RFC 6762 7.1).
   4. An AAAA question for the host gets an AAAA record or an NSEC that says there is none.
+  5. (2026-12-17) Every answer about the receiver carries both address families and the NSECs, the
+     way a MAXHUB does: the IPv4 browse answer in 1 holds the host's NSEC (RFC 6762 6.1) listing A,
+     an AAAA record if that NSEC lists AAAA, and the AirPlay instance's NSEC listing exactly SRV and
+     TXT; the AAAA answer in 4 also holds the A record and the host's NSEC.
 
 Usage: mdns-check.py <instance name>      exit 0 on success, 1 with the reasons otherwise.
 """
@@ -95,6 +99,17 @@ def parse(data):
                 rec['addr'] = socket.inet_ntoa(data[rdata_off:rdata_off + 4])
             elif rtype == T_AAAA:
                 rec['addr'] = socket.inet_ntop(socket.AF_INET6, data[rdata_off:rdata_off + 16])
+            elif rtype == T_NSEC:
+                nxt, p = read_name(data, rdata_off)
+                rec['next'] = '.'.join(nxt).lower()
+                rec['types'] = set()
+                while p < rdata_off + rdlen:
+                    window, blen = data[p], data[p + 1]
+                    for i, byte in enumerate(data[p + 2:p + 2 + blen]):
+                        for bit in range(8):
+                            if byte & (0x80 >> bit):
+                                rec['types'].add(window * 256 + i * 8 + bit)
+                    p += 2 + blen
             sections[sec].append(rec)
     return {'id': qid, 'flags': flags, 'questions': questions, **sections}
 
@@ -180,6 +195,20 @@ def main():
     a = [r for r in extra if r['type'] == T_A and r['name'] == target]
     if not any(r['addr'] == ip for r in a):
         problems.append(f'1: no A {target} -> {ip} with the PTR (got {[r["addr"] for r in a]})')
+    # 5. Both families and the NSECs in the same IPv4 answer.
+    host_nsec = [r for r in extra if r['type'] == T_NSEC and r['name'] == target]
+    inst_nsec = [r for r in extra if r['type'] == T_NSEC and r['name'] == ap_inst]
+    aaaa = [r for r in extra if r['type'] == T_AAAA and r['name'] == target]
+    print(f'     host NSEC types {sorted(host_nsec[0]["types"]) if host_nsec else None}, AAAA {[r["addr"] for r in aaaa]}, '
+          f'instance NSEC types {sorted(inst_nsec[0]["types"]) if inst_nsec else None}')
+    if not host_nsec or T_A not in host_nsec[0]['types'] or host_nsec[0]['next'] != target:
+        problems.append(f'5: no host NSEC for {target} listing A with the PTR')
+    elif T_AAAA in host_nsec[0]['types'] and not aaaa:
+        problems.append('5: the host NSEC lists AAAA but the IPv4 answer has no AAAA record')
+    elif T_AAAA not in host_nsec[0]['types'] and aaaa:
+        problems.append('5: an AAAA record came with a host NSEC that does not list AAAA')
+    if not inst_nsec or inst_nsec[0]['types'] != {T_SRV, T_TXT} or inst_nsec[0]['next'] != ap_inst:
+        problems.append(f'5: no instance NSEC for {ap_inst} listing exactly SRV and TXT with the PTR')
     if any(r['type'] == T_PTR and r['flush'] for r in extra):
         problems.append('1: a shared PTR record carries the cache-flush bit')
     for ptype in (ap_type, raop_type):
@@ -235,6 +264,10 @@ def main():
     print(f'  4. AAAA {target}: answer record types {kinds}')
     if not any(t in (T_AAAA, T_NSEC) for t in kinds):
         problems.append(f'4: no AAAA (or NSEC) answer for {target}')
+    extra4 = [(r['type'], r['name']) for _, m in got for r in m['an'] + m['ar']]
+    print(f'     all record types {sorted({t for t, _ in extra4})}')
+    if (T_A, target) not in extra4 or (T_NSEC, target) not in extra4:
+        problems.append(f'5: the AAAA answer for {target} does not also carry the A record and the host NSEC')
 
     if problems:
         print('mdns-check FAILED:\n  ' + '\n  '.join(problems))
