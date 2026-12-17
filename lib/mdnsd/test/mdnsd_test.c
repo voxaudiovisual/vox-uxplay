@@ -11,7 +11,8 @@
  * virtual switches, no default gateway, UXPLAY_MDNS_IF); the POSIX interface-name rules; the
  * per-record multicast rate limit; IPv4 multicast through the interface's own bound socket, the
  * send counters and the "stats" line (2026-12-16); a send error on a bound socket forces a full
- * rescan, with a per-interface back-off, a log throttle and an announce gate (2026-12-16).
+ * rescan, with a per-interface back-off, a log throttle and an announce gate; a rebuild that
+ * fails is retried (2026-12-16).
  */
 #include "../mdnsd.c"
 
@@ -568,6 +569,58 @@ static void test_send4_forced_reopen(void)
     mdnsd_destroy(m);
 }
 
+/* A forced rescan that runs while the link is still settling may fail to rejoin or to bind. The
+ * rebuild marks the interface again, so it is retried on its back-off and recovers when a later
+ * attempt works, even though the interface list never changed. */
+static void test_send4_failed_reopen_retried(void)
+{
+    mdnsd_t *m = airplay_responder("127.0.0.1", "255.0.0.0");
+    const uint64_t t0 = 2000000;
+    mdns_iface_t old, fresh;
+
+    /* A send error forced the first rescan at t0. */
+    m->ifaces[0].send4_reopen = ERR_NETDOWN;
+    CHECK(mdns_send4_rescan_flags_locked(m, t0) & MDNS_RESCAN_FORCE, "send error: first forced rescan");
+
+    /* That rebuild could not bind (or join): carried, opened with an error, marked again. */
+    old = m->ifaces[0];
+    fresh = iface4("127.0.0.1", "255.0.0.0", 1);
+    mdns_send4_carry(&fresh, 1, &old, 1);
+    fresh.open_error4 = ERR_ADDRNOTAVAIL;
+    mdns_send4_remark(&fresh, 1);
+    m->ifaces[0] = fresh;
+    CHECK(fresh.send4_reopen == ERR_ADDRNOTAVAIL && fresh.send4_streak == 1,
+          "a rebuild that did not get the bound socket or the group marks the interface again");
+    m->next_rescan = t0 + MDNS_RESCAN_MS;
+    mdns_send4_schedule_locked(m);
+    CHECK(m->next_rescan == t0 + 5000, "the retry is due at the end of the back-off (5 s)");
+    CHECK(mdns_send4_rescan_flags_locked(m, t0 + 5000) & MDNS_RESCAN_FORCE && m->ifaces[0].send4_streak == 2,
+          "the retry is a forced rescan");
+
+    /* The retry works: nothing is marked and no early rescan is due. */
+    old = m->ifaces[0];
+    fresh = iface4("127.0.0.1", "255.0.0.0", 1);
+    mdns_send4_carry(&fresh, 1, &old, 1);
+    fresh.open_error4 = 0;
+    mdns_send4_remark(&fresh, 1);
+    m->ifaces[0] = fresh;
+    m->next_rescan = t0 + 5000 + MDNS_RESCAN_MS;
+    mdns_send4_schedule_locked(m);
+    CHECK(!fresh.send4_reopen && m->next_rescan == t0 + 5000 + MDNS_RESCAN_MS,
+          "a retry that works: not marked, back to the 30 s rescan");
+
+    /* A real open on an address this host does not have: no group or no bound socket, so marked. */
+    m->ifaces[0] = iface4("203.0.113.9", "255.255.255.0", 1);
+    m->ifaces[0].joined[FAM4] = 0;
+    mdns_open_sockets_locked(m, 1);
+    mdns_send4_remark(m->ifaces, m->iface_count);
+    CHECK(m->ifaces[0].open_error4 != 0 && m->ifaces[0].send4_reopen == m->ifaces[0].open_error4,
+          "opening on an address not on this host fails and marks the interface");
+    CHECK(!(m->ifaces[0].logged_state & MDNS_LOGGED_BOUND4), "its logged state says not bound");
+    mdns_close_sockets_locked(m);
+    mdnsd_destroy(m);
+}
+
 int main(void)
 {
 #ifdef WIN32
@@ -583,6 +636,7 @@ int main(void)
     test_send_socket_and_stats();
     test_open_send4();
     test_send4_forced_reopen();
+    test_send4_failed_reopen_retried();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
