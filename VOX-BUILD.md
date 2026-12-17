@@ -114,7 +114,9 @@ packages CI uses.
 - **lib/mdnsd unit tests (internal builds).** `lib/mdnsd/test/mdnsd_test.c` checks the on-link rule
   for unicast replies (including a legacy query through the real handler over loopback), the
   adapter rules and `UXPLAY_MDNS_IF`, the per-record multicast rate limit, IPv4 multicast through
-  the interface's own bound socket, and the send counters and `mdnsd: stats` line.
+  the interface's own bound socket, the send counters and `mdnsd: stats` line, the records each
+  question gets on each family (both address records and the NSECs), the NSEC encoding, and a full
+  SRV and TXT reply through the query handler.
 - **Service discovery (internal builds).** With uxplay running, `vox/mdns-check.py` asks for it on
   the runner's own adapter and fails the build unless:
   - a multicast browse from port 5353 gets a multicast answer: the PTR, with SRV, TXT and the A
@@ -122,7 +124,10 @@ packages CI uses.
   - a legacy query (from another port) gets a unicast answer with the same ID, the question
     echoed, TTLs of 10 or less and no cache-flush bit;
   - a browse that lists the PTR as a known answer gets no PTR back;
-  - an AAAA question for the host gets an AAAA record or an NSEC.
+  - an AAAA question for the host gets an AAAA record or an NSEC;
+  - the IPv4 browse answer carries the host's NSEC (listing A), an AAAA record whenever that NSEC
+    lists AAAA, and the AirPlay instance's NSEC listing exactly SRV and TXT; the AAAA answer also
+    carries the A record and the host's NSEC.
   The log is `ci-mdns-check.txt` in the zip.
 
 ## What the zip holds
@@ -248,6 +253,33 @@ cache refreshes are QM. The responder now:
   packet, not that it reached the network. A failed send reads `last error 10065 (<Windows text>)
   on multicast via "<name>"`. Every `mdnsd:` line is now one line: the CR LF that Windows error
   strings end with is dropped.
+
+**2026-12-17, `lib/mdnsd`: both address families and NSEC in every answer.** With 0.1.13 the
+IPv4 multicast answers reached the network (3 of 3 from the Mini, 3 to 5 ms), but an iPhone or Mac
+on Wi-Fi still took about 6 s from tap to connect on SAT-0003, against about 2 s for the MAXHUB beside
+it. The box itself is fast after the TCP connect (about 1 s), so the time goes before it. The answers
+differ: the MAXHUB answers every query, over IPv4 and over IPv6, with PTR, SRV, TXT, A, AAAA and NSEC.
+The responder sent the A record only over IPv4, the AAAA only over IPv6, and an NSEC only to a question
+for a type it does not have. The responder now:
+
+- adds both the A and the AAAA record of the interface to every answer about a service instance
+  (PTR, SRV, TXT) or the host, whichever family the answer goes out on;
+- adds the host's NSEC (RFC 6762 section 6.1, listing A and AAAA, or only the family it has) to every
+  such answer, and the instance's NSEC (listing SRV and TXT) to every answer about an instance;
+- announces both address records on each family, with the NSECs in the additional section, and
+  withdraws an instance's NSEC (TTL 0) with its PTR, SRV and TXT in a goodbye;
+- writes additional records in the order SRV, TXT, A, AAAA, NSEC, so that a full packet drops the
+  NSECs first.
+
+The 2026-12-15 note that clients seeing both families "open two connections" had no evidence behind
+it; the MAXHUB and the Roku on the same LAN send both and connect normally.
+
+Windows' own mDNS service (Dnscache) also answers A and AAAA for the box's host name, with TTL 60.
+In the 12/16 captures it gave the same single A and link-local AAAA as the responder, so the two
+cache-flush answers agree and do not flush each other (RFC 6762 section 10.2). It would conflict
+only if Dnscache ever listed an address the responder does not (for example a global IPv6 address;
+the responder lists only the IPv4 address and the link-local IPv6 address of the interface). Its
+answers never carry an NSEC, so the responder's host NSEC is the only one on the wire.
 
 ## GPL notes
 

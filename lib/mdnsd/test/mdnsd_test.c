@@ -12,7 +12,9 @@
  * per-record multicast rate limit; IPv4 multicast through the interface's own bound socket, the
  * send counters and the "stats" line (2026-12-16); a send error on a bound socket forces a full
  * rescan, with a per-interface back-off, a log throttle and an announce gate; a rebuild that
- * fails is retried, and so is a bind or join that fails at start (2026-12-16).
+ * fails is retried, and so is a bind or join that fails at start (2026-12-16); every answer about
+ * the instance or the host carries A, AAAA and the NSECs on either family, the NSEC encoding, and
+ * a full SRV+TXT reply through mdns_handle_packet (2026-12-17).
  */
 #include "../mdnsd.c"
 
@@ -650,6 +652,293 @@ static void test_send4_start_remark(void)
 #endif
 }
 
+/* ------------------------------------------------- both address families and NSEC (2026-12-17) */
+
+/* An IPv4 interface that also has an IPv6 link-local address, like SAT-0003's Ethernet. */
+static mdns_iface_t iface46(void)
+{
+    mdns_iface_t i = iface4("10.10.30.175", "255.255.255.0", 7);
+    inet_pton(AF_INET6, "fe80::35b8:1b01:5167:31a7", i.ipv6);
+    i.has_ipv6 = 1;
+    i.joined[FAM6] = 1;
+    return i;
+}
+
+static mdnsd_t *showroom_responder(void)
+{
+    mdnsd_t *m = mdnsd_init("VOX-SAT-0003.local");
+    mdnsd_service_t ap, raop;
+    memset(&ap, 0, sizeof(ap));
+    memset(&raop, 0, sizeof(raop));
+    snprintf(ap.type, sizeof(ap.type), "_airplay._tcp.local");
+    snprintf(ap.instance, sizeof(ap.instance), "Vox Showroom");
+    snprintf(raop.type, sizeof(raop.type), "_raop._tcp.local");
+    snprintf(raop.instance, sizeof(raop.instance), "00E00F0063F6@Vox Showroom");
+    ap.port = raop.port = 7000;
+    ap.registered = raop.registered = 1;
+    mdnsd_txt_add(&ap.txt, "deviceid", "00:e0:0f:00:63:f6");
+    mdnsd_txt_add(&raop.txt, "txtvers", "1");
+    mdnsd_set_services(m, &ap, &raop);
+    return m;
+}
+
+/* Which records a question gets, on each family. Every answer about the instance or the host
+ * carries A, AAAA and the host's NSEC whichever family it goes out on (the MAXHUB does the
+ * same), and every answer about an instance carries that instance's NSEC. */
+static void test_records_both_families(void)
+{
+    mdnsd_t *m = showroom_responder();
+    mdns_iface_t i = iface46();
+    const unsigned int host = REC_BIT(REC_A) | REC_BIT(REC_AAAA) | REC_BIT(REC_NSEC_HOST);
+    char what[160];
+
+    CHECK(mdns_host_records(&i) == host, "host records: A, AAAA and the host NSEC");
+    CHECK(mdns_host_records(NULL) == 0, "host records without an interface: none");
+    {
+        mdns_iface_t only4 = iface4("10.10.30.175", "255.255.255.0", 7);
+        CHECK(mdns_host_records(&only4) == (REC_BIT(REC_A) | REC_BIT(REC_NSEC_HOST)),
+              "host records, IPv4 only: A and the NSEC (which then says no AAAA)");
+    }
+
+    for (int family = FAM4; family <= FAM6; family++) {
+        const char *fam = family == FAM4 ? "IPv4" : "IPv6";
+        unsigned int an, ar;
+
+        an = ar = 0;
+        mdns_answer_question(m, &m->type_name[0], DNS_TYPE_PTR, &i, family, &an, &ar);
+        snprintf(what, sizeof(what), "%s PTR browse: answer PTR; additional SRV, TXT, A, AAAA, host NSEC, instance NSEC", fam);
+        CHECK(an == REC_BIT(REC_PTR_AP) &&
+              ar == (REC_BIT(REC_SRV_AP) | REC_BIT(REC_TXT_AP) | REC_BIT(REC_NSEC_AP) | host), what);
+
+        an = ar = 0;
+        mdns_answer_question(m, &m->instance_name[0], DNS_TYPE_SRV, &i, family, &an, &ar);
+        mdns_answer_question(m, &m->instance_name[0], DNS_TYPE_TXT, &i, family, &an, &ar);
+        snprintf(what, sizeof(what), "%s SRV+TXT: answer SRV, TXT; additional A, AAAA, host NSEC, instance NSEC", fam);
+        CHECK(an == (REC_BIT(REC_SRV_AP) | REC_BIT(REC_TXT_AP)) && ar == (REC_BIT(REC_NSEC_AP) | host), what);
+
+        an = ar = 0;
+        mdns_answer_question(m, &m->instance_name[1], DNS_TYPE_TXT, &i, family, &an, &ar);
+        snprintf(what, sizeof(what), "%s RAOP TXT alone: additional A, AAAA, host NSEC and the RAOP NSEC", fam);
+        CHECK(an == REC_BIT(REC_TXT_RAOP) && ar == (REC_BIT(REC_NSEC_RAOP) | host), what);
+
+        an = ar = 0;
+        mdns_answer_question(m, &m->instance_name[0], DNS_TYPE_A, &i, family, &an, &ar);
+        snprintf(what, sizeof(what), "%s A question for the instance name: answered by its NSEC", fam);
+        CHECK(an == REC_BIT(REC_NSEC_AP), what);
+
+        an = ar = 0;
+        mdns_answer_question(m, &m->host, DNS_TYPE_A, &i, family, &an, &ar);
+        snprintf(what, sizeof(what), "%s A for the host: answer A; additional AAAA and host NSEC", fam);
+        CHECK(an == REC_BIT(REC_A) && (ar & ~an) == (REC_BIT(REC_AAAA) | REC_BIT(REC_NSEC_HOST)), what);
+
+        an = ar = 0;
+        mdns_answer_question(m, &m->host, DNS_TYPE_AAAA, &i, family, &an, &ar);
+        snprintf(what, sizeof(what), "%s AAAA for the host: answer AAAA; additional A and host NSEC", fam);
+        CHECK(an == REC_BIT(REC_AAAA) && (ar & ~an) == (REC_BIT(REC_A) | REC_BIT(REC_NSEC_HOST)), what);
+
+        an = ar = 0;
+        mdns_answer_question(m, &m->host, DNS_TYPE_ANY, &i, family, &an, &ar);
+        snprintf(what, sizeof(what), "%s ANY for the host: answer A and AAAA; additional host NSEC", fam);
+        CHECK(an == (REC_BIT(REC_A) | REC_BIT(REC_AAAA)) && (ar & ~an) == REC_BIT(REC_NSEC_HOST), what);
+
+        an = ar = 0;
+        mdns_answer_question(m, &m->host, 13 /* HINFO */, &i, family, &an, &ar);
+        snprintf(what, sizeof(what), "%s HINFO for the host: answer the NSEC; additional A and AAAA", fam);
+        CHECK(an == REC_BIT(REC_NSEC_HOST) && (ar & ~an) == (REC_BIT(REC_A) | REC_BIT(REC_AAAA)), what);
+    }
+
+    CHECK(mdns_announce_nsec(m, &i) == (REC_BIT(REC_NSEC_HOST) | REC_BIT(REC_NSEC_AP) | REC_BIT(REC_NSEC_RAOP)),
+          "announcement: host NSEC and both instance NSECs in the additional section");
+    mdnsd_destroy(m);
+}
+
+/* Write one record and return where its fields start. */
+static size_t put_one(mdnsd_t *m, mdns_packet_t *pkt, int rec, const mdns_iface_t *i, mdns_send_mode_t mode)
+{
+    mdns_record_ctx_t ctx;
+    ctx.iface = i;
+    ctx.mode = mode;
+    ctx.goodbye = 0;
+    mdns_begin_packet(pkt, 0, NULL, 0, 0);
+    return mdns_put_record(m, pkt, rec, &ctx) ? 0 : 12;
+}
+
+/* Read the record at off: owner, type, class, TTL, and the rdata span. */
+static int read_rr(const unsigned char *pkt, size_t len, size_t *off, mdns_name_t *owner, uint16_t *type,
+                   uint16_t *klass, uint32_t *ttl, size_t *rdata, uint16_t *rdlength)
+{
+    if (mdns_read_name(pkt, len, off, owner) || *off + 10 > len) return -1;
+    *type = mdns_read_u16(pkt + *off);
+    *klass = mdns_read_u16(pkt + *off + 2);
+    *ttl = mdns_read_u32(pkt + *off + 4);
+    *rdlength = mdns_read_u16(pkt + *off + 8);
+    *rdata = *off + 10;
+    *off = *rdata + *rdlength;
+    return *off <= len ? 0 : -1;
+}
+
+/* RFC 6762 section 6.1: owner = the name, Next Domain Name = the same name, one window block
+ * (0) of at most 32 bytes, and only the types the name has. */
+static int check_nsec(mdnsd_t *m, int rec, const mdns_iface_t *i, mdns_send_mode_t mode, const mdns_name_t *name,
+                      uint32_t want_ttl, uint16_t want_class, const unsigned char *bitmap, size_t bitmap_len)
+{
+    mdns_packet_t pkt;
+    mdns_name_t owner, next;
+    uint16_t type, klass, rdlength;
+    uint32_t ttl;
+    size_t off = put_one(m, &pkt, rec, i, mode), rdata, p;
+    if (!off || read_rr(pkt.bytes, pkt.length, &off, &owner, &type, &klass, &ttl, &rdata, &rdlength)) return 0;
+    if (type != DNS_TYPE_NSEC || klass != want_class || ttl != want_ttl || !mdns_name_equal(&owner, name)) return 0;
+    p = rdata;
+    /* The Next Domain Name is written uncompressed: a pointer would be a first byte >= 0xC0. */
+    if (pkt.bytes[p] >= 0xc0 || mdns_read_name(pkt.bytes, pkt.length, &p, &next) || !mdns_name_equal(&next, name)) return 0;
+    if (p + 2 + bitmap_len != rdata + rdlength) return 0;
+    if (pkt.bytes[p] != 0 || pkt.bytes[p + 1] != bitmap_len) return 0;
+    return memcmp(pkt.bytes + p + 2, bitmap, bitmap_len) == 0;
+}
+
+static void test_nsec_encoding(void)
+{
+    mdnsd_t *m = showroom_responder();
+    mdns_iface_t both = iface46();
+    mdns_iface_t only4 = iface4("10.10.30.175", "255.255.255.0", 7);
+    mdns_iface_t only6 = iface46();
+    /* Type bitmaps (RFC 4034 4.1.2): A = 1, TXT = 16, AAAA = 28, SRV = 33. */
+    const unsigned char host_both[4] = { 0x40, 0x00, 0x00, 0x08 };
+    const unsigned char host_v4[1] = { 0x40 };
+    const unsigned char host_v6[4] = { 0x00, 0x00, 0x00, 0x08 };
+    const unsigned char instance[5] = { 0x00, 0x00, 0x80, 0x00, 0x40 };
+    const uint16_t flush = DNS_CLASS_IN | DNS_CACHE_FLUSH;
+    only6.ipv4 = 0;
+
+    CHECK(check_nsec(m, REC_NSEC_HOST, &both, SEND_MULTICAST, &m->host, MDNS_TTL_HOST, flush, host_both, 4),
+          "host NSEC, A and AAAA: bitmap 40 00 00 08, TTL 120, cache-flush, next name = host");
+    CHECK(check_nsec(m, REC_NSEC_HOST, &only4, SEND_MULTICAST, &m->host, MDNS_TTL_HOST, flush, host_v4, 1),
+          "host NSEC, IPv4 only: bitmap 40 (one byte)");
+    CHECK(check_nsec(m, REC_NSEC_HOST, &only6, SEND_UNICAST, &m->host, MDNS_TTL_HOST, flush, host_v6, 4),
+          "host NSEC, IPv6 only: bitmap 00 00 00 08");
+    CHECK(check_nsec(m, REC_NSEC_AP, &both, SEND_MULTICAST, &m->instance_name[0], MDNSD_TTL_SERVICE, flush, instance, 5),
+          "AirPlay instance NSEC: SRV and TXT only (00 00 80 00 40), TTL 4500, cache-flush");
+    CHECK(check_nsec(m, REC_NSEC_RAOP, &both, SEND_MULTICAST, &m->instance_name[1], MDNSD_TTL_SERVICE, flush, instance, 5),
+          "RAOP instance NSEC: owner is the RAOP instance, SRV and TXT only");
+    CHECK(check_nsec(m, REC_NSEC_HOST, &both, SEND_LEGACY, &m->host, MDNS_TTL_LEGACY, DNS_CLASS_IN, host_both, 4),
+          "legacy host NSEC: TTL 10, no cache-flush bit");
+    {
+        mdns_packet_t pkt;
+        mdns_record_ctx_t ctx;
+        mdns_name_t owner;
+        uint16_t type, klass, rdlength;
+        uint32_t ttl = 1;
+        size_t rdata, off = 12;
+        ctx.iface = &both;
+        ctx.mode = SEND_MULTICAST;
+        ctx.goodbye = 1;
+        mdns_begin_packet(&pkt, 0, NULL, 0, 0);
+        CHECK(!mdns_put_record(m, &pkt, REC_NSEC_AP, &ctx) &&
+              !read_rr(pkt.bytes, pkt.length, &off, &owner, &type, &klass, &ttl, &rdata, &rdlength) &&
+              type == DNS_TYPE_NSEC && ttl == 0, "goodbye: the instance NSEC goes out with TTL 0");
+    }
+    {
+        mdns_packet_t pkt;
+        mdns_name_t owner;
+        uint16_t type, klass, rdlength;
+        uint32_t ttl;
+        size_t rdata, off = put_one(m, &pkt, REC_AAAA, &both, SEND_MULTICAST);
+        CHECK(off && !read_rr(pkt.bytes, pkt.length, &off, &owner, &type, &klass, &ttl, &rdata, &rdlength) &&
+              type == DNS_TYPE_AAAA && rdlength == 16 && !memcmp(pkt.bytes + rdata, both.ipv6, 16) &&
+              klass == flush && ttl == MDNS_TTL_HOST, "AAAA record: the interface's link-local address, TTL 120, cache-flush");
+    }
+    mdnsd_destroy(m);
+}
+
+/* A full reply through mdns_handle_packet: a legacy SRV+TXT query over IPv4 loopback gets SRV
+ * and TXT, and in the additional section A, AAAA, the host NSEC and the instance NSEC. */
+static void test_reply_both_families(void)
+{
+    mdnsd_t *m = showroom_responder();
+    struct sockaddr_in rx_addr = v4("127.0.0.1", 0);
+    socklen_t len = sizeof(rx_addr);
+    int rx = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    int tx = (int) socket(AF_INET, SOCK_DGRAM, 0);
+    unsigned char query[128], reply[1500];
+    size_t q = 0;
+    mdns_recv_info_t info;
+    fd_set fds;
+    struct timeval tv;
+    int n = 0;
+    int an_srv = 0, an_txt = 0, ar_a = 0, ar_aaaa = 0, ar_nsec_host = 0, ar_nsec_inst = 0, other = 0;
+
+    bind(rx, (struct sockaddr *) &rx_addr, sizeof(rx_addr));
+    getsockname(rx, (struct sockaddr *) &rx_addr, &len);
+    m->ifaces[0] = iface46();
+    m->ifaces[0].ipv4 = htonl(INADDR_LOOPBACK);
+    m->ifaces[0].mask4 = htonl(0xff000000u);
+    m->ifaces[0].index4 = m->ifaces[0].index6 = 1;
+    m->iface_count = 1;
+    m->sock_fd[FAM4] = tx;
+
+    memset(query, 0, 12);
+    query[0] = 0x51; query[1] = 0x52; query[5] = 2;
+    q = 12;
+    memcpy(query + q, "\x0cVox Showroom\x08_airplay\x04_tcp\x05local\x00", 34); q += 34;
+    query[q++] = 0; query[q++] = DNS_TYPE_SRV; query[q++] = 0; query[q++] = 1;
+    query[q++] = 0xc0; query[q++] = 12;
+    query[q++] = 0; query[q++] = DNS_TYPE_TXT; query[q++] = 0; query[q++] = 1;
+
+    memset(&info, 0, sizeof(info));
+    memcpy(&info.from, &rx_addr, sizeof(rx_addr));
+    info.from_len = sizeof(rx_addr);
+    info.ifindex = 1;
+    info.dst_known = 1;
+    info.dst_multicast = 1;
+    mdns_handle_packet(m, FAM4, query, q, &info);
+
+    FD_ZERO(&fds);
+    FD_SET(rx, &fds);
+    tv.tv_sec = 1;
+    tv.tv_usec = 0;
+    if (select(rx + 1, &fds, NULL, NULL, &tv) > 0) {
+        n = (int) recv(rx, (char *) reply, sizeof(reply), 0);
+    }
+    CHECK(n > 12, "SRV+TXT over IPv4: a reply came back");
+    if (n > 12) {
+        size_t off = 12;
+        uint16_t qd = mdns_read_u16(reply + 4), ancount = mdns_read_u16(reply + 6), arcount = mdns_read_u16(reply + 10);
+        for (uint16_t k = 0; k < qd; k++) {
+            mdns_name_t skip;
+            mdns_read_name(reply, (size_t) n, &off, &skip);
+            off += 4;
+        }
+        for (unsigned int k = 0; k < (unsigned int) ancount + arcount; k++) {
+            mdns_name_t owner;
+            uint16_t type, klass, rdlength;
+            uint32_t ttl;
+            size_t rdata;
+            int in_an = k < ancount;
+            if (read_rr(reply, (size_t) n, &off, &owner, &type, &klass, &ttl, &rdata, &rdlength)) {
+                other++;
+                break;
+            }
+            if (in_an && type == DNS_TYPE_SRV) an_srv++;
+            else if (in_an && type == DNS_TYPE_TXT) an_txt++;
+            else if (!in_an && type == DNS_TYPE_A && mdns_name_equal(&owner, &m->host)) ar_a++;
+            else if (!in_an && type == DNS_TYPE_AAAA && mdns_name_equal(&owner, &m->host) && rdlength == 16 &&
+                     !memcmp(reply + rdata, m->ifaces[0].ipv6, 16)) ar_aaaa++;
+            else if (!in_an && type == DNS_TYPE_NSEC && mdns_name_equal(&owner, &m->host)) ar_nsec_host++;
+            else if (!in_an && type == DNS_TYPE_NSEC && mdns_name_equal(&owner, &m->instance_name[0])) ar_nsec_inst++;
+            else other++;
+        }
+        CHECK(ancount == 2 && an_srv == 1 && an_txt == 1, "SRV+TXT over IPv4: answers SRV and TXT");
+        CHECK(ar_a == 1 && ar_aaaa == 1, "SRV+TXT over IPv4: additional A and the link-local AAAA (both families)");
+        CHECK(ar_nsec_host == 1 && ar_nsec_inst == 1, "SRV+TXT over IPv4: additional host NSEC and instance NSEC");
+        CHECK(arcount == 4 && other == 0, "SRV+TXT over IPv4: nothing else in the reply");
+    }
+    m->sock_fd[FAM4] = -1;
+    CLOSESOCKET(tx);
+    CLOSESOCKET(rx);
+    mdnsd_destroy(m);
+}
+
 int main(void)
 {
 #ifdef WIN32
@@ -667,6 +956,9 @@ int main(void)
     test_send4_forced_reopen();
     test_send4_failed_reopen_retried();
     test_send4_start_remark();
+    test_records_both_families();
+    test_nsec_encoding();
+    test_reply_both_families();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
