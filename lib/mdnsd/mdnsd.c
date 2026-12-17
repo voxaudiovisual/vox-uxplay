@@ -51,6 +51,13 @@
  *  - Send counters per family (multicast and unicast: sent, ok, failed), the
  *    socket and source the last multicast used, and the last send error, in a
  *    "mdnsd: stats ..." line 15 s after start and then each minute they change.
+ *  - A link flap shorter than the 30 s rescan (cable replug, switch reboot) with
+ *    DHCP handing back the same address leaves the interface list unchanged, so
+ *    a bound socket the flap broke was never reopened. Now a multicast send on a
+ *    bound socket that fails with "address not available", "network down" or
+ *    "network/host unreachable" marks that socket for reopen and pulls the next
+ *    rescan forward; the mdnsd thread reopens it (at most once per 5 s), logs a
+ *    "mdnsd: reopen ..." line with the counters, and announces again.
  */
 
 #if defined(__linux__) && !defined(_GNU_SOURCE)
@@ -95,6 +102,7 @@
 #define MDNS_ANNOUNCE_COUNT 3
 #define MDNS_STATS_FIRST_MS 15000
 #define MDNS_STATS_MS 60000
+#define MDNS_REOPEN_BACKOFF_MS 5000 /* at most one forced reopen of the bound sockets per 5 s */
 
 #define DNS_TYPE_A 1
 #define DNS_TYPE_PTR 12
@@ -157,6 +165,8 @@ typedef struct {
     int send_error[2];            /* last send error logged, so it logs once */
     int send4_open;               /* send4_fd is this interface's own IPv4 multicast socket */
     int send4_fd;                 /* bound to ipv4:5353; only meaningful when send4_open */
+    int send4_reopen;             /* the send error that asks the thread to reopen send4_fd; 0: none */
+    int send4_open_error;         /* last error logged for a failed reopen, so it logs once */
 } mdns_iface_t;
 
 /* Send counters for one kind of send (multicast or unicast) on one family. */
@@ -208,6 +218,9 @@ struct mdnsd_s {
     int announce_interval;
     mdns_send_stats_t stats[2];
     uint64_t next_stats;
+    int send4_reopen_wanted;      /* an interface has send4_reopen set */
+    uint64_t send4_reopen_at;     /* when the thread last reopened marked sockets; 0: never */
+    unsigned long send4_reopens;  /* bound sockets reopened after a send error, since start */
 
     thread_handle_t thread;
     mutex_handle_t mutex;
@@ -756,6 +769,36 @@ static void mdns_count_send(mdnsd_t *mdnsd, mdns_iface_t *iface, int family, mdn
     }
 }
 
+/* Does a failed send say the socket's address or link went away (so reopening may help)? */
+static int mdns_send4_error_reopens(int error)
+{
+#ifdef WIN32
+    return error == WSAEADDRNOTAVAIL || error == WSAENETUNREACH || error == WSAEHOSTUNREACH ||
+           error == WSAENETDOWN;
+#else
+    return error == EADDRNOTAVAIL || error == ENETUNREACH || error == EHOSTUNREACH || error == ENETDOWN;
+#endif
+}
+
+/* A multicast send on this interface's bound socket failed. With an error that reopening may
+ * fix, mark the socket and bring the next rescan forward (to now, or to the end of the back-off):
+ * the mdnsd thread reopens it there (mdns_reopen_send4_locked), never the sending thread, so that
+ * select never sees a closed socket. Called with the mutex held. */
+static void mdns_send4_failed_locked(mdnsd_t *mdnsd, mdns_iface_t *iface, int error)
+{
+    uint64_t due;
+
+    if (!mdns_send4_error_reopens(error)) {
+        return;
+    }
+    iface->send4_reopen = error;
+    mdnsd->send4_reopen_wanted = 1;
+    due = mdnsd->send4_reopen_at ? mdnsd->send4_reopen_at + MDNS_REOPEN_BACKOFF_MS : 0;
+    if (due < mdnsd->next_rescan) {
+        mdnsd->next_rescan = due;
+    }
+}
+
 static void mdns_send_packet(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
                              mdns_send_mode_t mode, const struct sockaddr *to,
                              socklen_t to_len, const mdns_packet_t *packet)
@@ -839,6 +882,9 @@ static void mdns_send_packet(mdnsd_t *mdnsd, mdns_iface_t *iface, int family,
             if (iface) {
                 iface->send_error[family] = error;
             }
+        }
+        if (bound) {
+            mdns_send4_failed_locked(mdnsd, iface, error);
         }
     } else if (iface && iface->send_error[family]) {
         mdns_log("%s send on \"%s\" works again", mdns_family_name(family), iface->name);
@@ -1638,6 +1684,79 @@ static void mdns_rescan_locked(mdnsd_t *mdnsd, int force)
     mdns_schedule_announce_locked(mdnsd);
 }
 
+/* Reopen the bound IPv4 socket of each interface a failed send marked (mdns_send4_failed_locked),
+ * even when the interface list looks unchanged. The mdnsd thread only, before it snapshots the
+ * sockets for select, right after mdns_rescan_locked (which, if the list did change, already
+ * reopened every socket). At most once per MDNS_REOPEN_BACKOFF_MS, so a dead interface cannot
+ * cause a reopen storm; a socket that will not reopen stays marked and is tried again after the
+ * back-off, multicast going out the shared socket meanwhile. The send counters are per family,
+ * not per socket, so a reopen does not reset them. Returns the number of sockets reopened. */
+static int mdns_reopen_send4_locked(mdnsd_t *mdnsd, uint64_t now)
+{
+    int reopened = 0;
+    int still_marked = 0;
+
+    if (!mdnsd->send4_reopen_wanted) {
+        return 0;
+    }
+    if (mdnsd->send4_reopen_at && now < mdnsd->send4_reopen_at + MDNS_REOPEN_BACKOFF_MS) {
+        if (mdnsd->send4_reopen_at + MDNS_REOPEN_BACKOFF_MS < mdnsd->next_rescan) {
+            mdnsd->next_rescan = mdnsd->send4_reopen_at + MDNS_REOPEN_BACKOFF_MS;
+        }
+        return 0;
+    }
+    mdnsd->send4_reopen_wanted = 0;
+    mdnsd->send4_reopen_at = now;
+    for (int i = 0; i < mdnsd->iface_count; i++) {
+        mdns_iface_t *iface = &mdnsd->ifaces[i];
+        const mdns_counter_t *c = &mdnsd->stats[FAM4].mcast;
+        char addr4[INET_ADDRSTRLEN] = "?";
+        struct in_addr in;
+        int fd;
+
+        if (!iface->send4_reopen) {
+            continue;
+        }
+        in.s_addr = iface->ipv4;
+        inet_ntop(AF_INET, &in, addr4, sizeof(addr4));
+        if (iface->send4_open) {
+            CLOSESOCKET(iface->send4_fd);
+            iface->send4_open = 0;
+        }
+        fd = mdns_open_send4(iface);
+        if (fd < 0) {
+            if (iface->send4_open_error != -fd) {
+                mdns_log("reopen IPv4 \"%s\" from %s:%d failed: error %d (%s); multicast goes out the shared "
+                         "socket and it is tried again every %d s", iface->name, addr4, MDNS_PORT, -fd,
+                         SOCKET_ERROR_STRING(-fd), MDNS_REOPEN_BACKOFF_MS / 1000);
+                iface->send4_open_error = -fd;
+            }
+            still_marked = 1;
+            continue;
+        }
+        iface->send4_fd = fd;
+        iface->send4_open = 1;
+        iface->send4_open_error = 0;
+        mdnsd->send4_reopens++;
+        reopened++;
+        mdns_log("reopen IPv4 \"%s\": bound socket from %s:%d reopened after send error %d (%s); "
+                 "reopens %lu; multicast sent %lu, ok %lu, failed %lu", iface->name, addr4, MDNS_PORT,
+                 iface->send4_reopen, SOCKET_ERROR_STRING(iface->send4_reopen), mdnsd->send4_reopens,
+                 c->sent, c->ok, c->failed);
+        iface->send4_reopen = 0;
+    }
+    if (still_marked) {
+        mdnsd->send4_reopen_wanted = 1;
+        if (now + MDNS_REOPEN_BACKOFF_MS < mdnsd->next_rescan) {
+            mdnsd->next_rescan = now + MDNS_REOPEN_BACKOFF_MS;
+        }
+    }
+    if (reopened) {
+        mdns_schedule_announce_locked(mdnsd); /* RFC 6762 section 8.3: announce again after a link change */
+    }
+    return reopened;
+}
+
 /* ------------------------------------------------------------------- input */
 
 typedef struct {
@@ -2070,6 +2189,7 @@ static THREAD_RETVAL mdns_thread(void *arg)
         if (now >= mdnsd->next_rescan) {
             mdns_rescan_locked(mdnsd, 0);
             mdnsd->next_rescan = now + MDNS_RESCAN_MS;
+            mdns_reopen_send4_locked(mdnsd, now); /* may bring next_rescan forward again */
         }
         if (now >= mdnsd->next_reannounce) {
             mdns_schedule_announce_locked(mdnsd);
@@ -2239,6 +2359,9 @@ int mdnsd_start(mdnsd_t *mdnsd)
     mdnsd->next_rescan = mdns_now_ms() + MDNS_RESCAN_MS;
     mdnsd->next_stats = mdns_now_ms() + MDNS_STATS_FIRST_MS;
     memset(mdnsd->stats, 0, sizeof(mdnsd->stats));
+    mdnsd->send4_reopen_wanted = 0;
+    mdnsd->send4_reopen_at = 0;
+    mdnsd->send4_reopens = 0;
     mdns_schedule_announce_locked(mdnsd);
     mdnsd->announce_left = 0; /* mdnsd_announce starts the burst */
 
