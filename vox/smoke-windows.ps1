@@ -10,12 +10,15 @@
 #      and plain resolvers do and checks every answer (log kept as ci-mdns-check.txt). Builds whose
 #      responder says how IPv4 multicast goes out ("mdnsd: IPv4 multicast on ...") must also send it
 #      from a bound socket, counted ok in an "mdnsd: stats IPv4" line.
+#   5. internal builds with the front door modes: vox/door-test.py runs an announcer and two
+#      workers and plays the door and the phones (log kept as ci-door-test.txt).
 param([Parameter(Mandatory = $true)][string]$Root, [string]$Mdns = 'internal')
 $ErrorActionPreference = 'Stop'
 
 # Python runs the mDNS check. Find it before PATH is cleared below.
 $python = (Get-Command python -ErrorAction SilentlyContinue).Source
 $mdnsCheck = Join-Path $PSScriptRoot 'mdns-check.py'
+$doorTest = Join-Path $PSScriptRoot 'door-test.py'
 
 $bin = Join-Path $Root 'bin'
 $env:PATH = "$bin;$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
@@ -130,11 +133,31 @@ function Invoke-MdnsCheck {
   return $problems
 }
 
+# Front door modes (-vox-announce, -vox-worker). A pull request builds its own head, which has
+# them; a ref built by hand may be older than they are.
+function Invoke-DoorTest {
+  $help = (& $uxplay -h 2>&1 | ForEach-Object { "$_" }) -join "`n"
+  if ($env:GITHUB_EVENT_NAME -ne 'pull_request' -and $help -notmatch '-vox-announce') {
+    Write-Host '== front door test: skipped, this build has no -vox-announce'
+    return @()
+  }
+  Write-Host '== front door test: vox/door-test.py'
+  if (-not $python) { return @('python is not on this runner, so the front door test cannot run') }
+  $log = Join-Path $Root 'ci-door-test.txt'
+  $out = & $python -I -u $doorTest $uxplay 2>&1 | ForEach-Object { "$_" }
+  $code = $LASTEXITCODE
+  Set-Content -Path $log -Value $out
+  $out | Write-Host
+  if ($code -ne 0) { return @("vox/door-test.py failed (exit $code); see ci-door-test.txt") }
+  return @()
+}
+
 if ($runUxplay) {
   $all = @()
   $all += Invoke-UxPlayRun 'd3d11' '-n VoxCI -nh -p -nofreeze -vs d3d11videosink -fs'
   $all += Invoke-UxPlayRun 'vrtp' '-n VoxCI -nh -p -nofreeze -vrtp "config-interval=1 ! udpsink host=127.0.0.1 port=5000"'
   if ($Mdns -eq 'internal') { $all += Invoke-MdnsCheck }
+  if ($Mdns -eq 'internal') { $all += Invoke-DoorTest }
   if ($all.Count -gt 0) { Write-Error ("uxplay startup failed:`n" + ($all -join "`n")) }
 }
 'smoke test passed' | Write-Host

@@ -51,6 +51,10 @@ httpd_t *httpd_init(logger_t *logger, httpd_callbacks_t *callbacks, int  nohold)
 
 int httpd_is_running(httpd_t *httpd);
 
+/* "-vox-worker": listen on 127.0.0.1 only, and expect a VOX1 address line (lib/vox1.h)
+ * first on every connection. Call before httpd_start(). */
+void httpd_set_vox_worker(httpd_t *httpd);
+
 int httpd_start(httpd_t *httpd, unsigned short *port);
 void httpd_stop(httpd_t *httpd);
 

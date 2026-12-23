@@ -99,6 +99,8 @@ def parse(data):
                 rec['addr'] = socket.inet_ntoa(data[rdata_off:rdata_off + 4])
             elif rtype == T_AAAA:
                 rec['addr'] = socket.inet_ntop(socket.AF_INET6, data[rdata_off:rdata_off + 16])
+            elif rtype == T_TXT:
+                rec['data'] = data[rdata_off:off]
             elif rtype == T_NSEC:
                 nxt, p = read_name(data, rdata_off)
                 rec['next'] = '.'.join(nxt).lower()

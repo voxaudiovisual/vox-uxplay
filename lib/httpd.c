@@ -13,6 +13,10 @@
  *
  *===================================================================
  * modified by fduncanh 2022-2026
+ *
+ * Modified by Vox Audio Visual, 2026-12-23 (vox-uxplay): the "-vox-worker" mode. The
+ * listener binds 127.0.0.1 only, and every connection starts with a VOX1 address line
+ * (lib/vox1.h) that replaces the addresses accept() saw.
  */
 
 #include <stdlib.h>
@@ -20,7 +24,9 @@
 #include <stdio.h>
 #include <assert.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <errno.h>
+#include <time.h>
 
 #include "httpd.h"
 #include "netutils.h"
@@ -28,6 +34,7 @@
 #include "compat.h"
 #include "logger.h"
 #include "utils.h"
+#include "vox1.h"
 
 static const char *typename[] = {
     [CONNECTION_TYPE_UNKNOWN] = "Unknown",
@@ -48,6 +55,17 @@ struct http_connection_s {
 };
 typedef struct http_connection_s http_connection_t;
 
+/* -vox-worker: a connection that has not sent its whole VOX1 line yet. It is not
+ * an HTTP connection yet, so it holds no connection slot. */
+#define VOX_MAX_PENDING 12
+#define VOX_LINE_DEADLINE_MS 2000
+typedef struct {
+    int socket_fd;              /* -1: free */
+    int selected;               /* in the fd set of the current select() */
+    uint64_t deadline_ms;
+    vox1_reader_t reader;
+} vox_pending_t;
+
 struct httpd_s {
     logger_t *logger;
     httpd_callbacks_t callbacks;
@@ -65,6 +83,10 @@ struct httpd_s {
     /* Server fds for accepting connections */
     int server_fd4;
     int server_fd6;
+
+    /* -vox-worker only */
+    char vox_worker;
+    vox_pending_t vox_pending[VOX_MAX_PENDING];
 };
 
 const char *
@@ -167,6 +189,9 @@ httpd_init(logger_t *logger, httpd_callbacks_t *callbacks, int nohold)
     }
 
     httpd->nohold = (nohold ? 1 : 0);
+    for (int i = 0; i < VOX_MAX_PENDING; i++) {
+        httpd->vox_pending[i].socket_fd = -1;
+    }
     httpd->max_connections = MAX_CONNECTIONS;  
     httpd->connections = calloc(httpd->max_connections, sizeof(http_connection_t));
     if (!httpd->connections) {
@@ -281,6 +306,105 @@ httpd_add_connection(httpd_t *httpd, int fd, unsigned char *local, int local_len
     return 0;
 }
 
+static uint64_t
+vox_now_ms(void)
+{
+#ifdef _WIN32
+    return (uint64_t) GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+#endif
+}
+
+/* why == NULL: close without a warning (the httpd is stopping) */
+static void
+vox_pending_close(httpd_t *httpd, vox_pending_t *pending, const char *why)
+{
+    if (why) {
+        logger_log(httpd->logger, LOGGER_WARNING, "VOX1: closing connection on socket %d: %s",
+                   pending->socket_fd, why);
+    }
+    shutdown(pending->socket_fd, SHUT_RDWR);
+    CLOSESOCKET(pending->socket_fd);
+    pending->socket_fd = -1;
+}
+
+static void
+vox_pending_add(httpd_t *httpd, int fd)
+{
+    vox_pending_t *pending = NULL;
+    vox_pending_t *oldest = &httpd->vox_pending[0];
+
+    for (int i = 0; i < VOX_MAX_PENDING; i++) {
+        if (httpd->vox_pending[i].socket_fd == -1) {
+            pending = &httpd->vox_pending[i];
+            break;
+        }
+        if (httpd->vox_pending[i].deadline_ms < oldest->deadline_ms) {
+            oldest = &httpd->vox_pending[i];
+        }
+    }
+    if (!pending) {
+        /* never make a new connection wait for stalled ones */
+        vox_pending_close(httpd, oldest, "too many connections without an address line");
+        pending = oldest;
+    }
+    memset(pending, 0, sizeof(*pending));
+    pending->socket_fd = fd;
+    pending->deadline_ms = vox_now_ms() + VOX_LINE_DEADLINE_MS;
+}
+
+static int httpd_add_connection(httpd_t *httpd, int fd, unsigned char *local, int local_len,
+                                unsigned char *remote, int remote_len, unsigned int zone_id);
+
+/* The socket is readable. Takes the bytes of the VOX1 line, and nothing after it:
+ * MSG_PEEK first, then recv exactly what belongs to the line. Never blocks. */
+static void
+vox_pending_read(httpd_t *httpd, vox_pending_t *pending)
+{
+    char data[VOX1_MAX_LINE];
+    vox1_address_t address;
+    int consumed = 0;
+
+    int peeked = (int) recv(pending->socket_fd, data, sizeof(data), MSG_PEEK);
+    if (peeked <= 0) {
+        vox_pending_close(httpd, pending, "closed before the address line was complete");
+        return;
+    }
+    vox1_status_t status = vox1_feed(&pending->reader, data, peeked, &consumed, &address);
+    if (status == VOX1_BAD) {
+        vox_pending_close(httpd, pending, "missing, malformed or oversized address line");
+        return;
+    }
+    if ((int) recv(pending->socket_fd, data, consumed, 0) != consumed) {
+        vox_pending_close(httpd, pending, "error reading the address line");
+        return;
+    }
+    if (status == VOX1_MORE) {
+        return;
+    }
+
+    if (httpd->open_connections >= httpd->max_connections) {
+        vox_pending_close(httpd, pending, "max connections reached");
+        return;
+    }
+    logger_log(httpd->logger, LOGGER_INFO, "Accepted IPv%d client on socket %d, port %u",
+               address.family, pending->socket_fd, address.local_port);
+    char ip_address[50] = { '\0' };
+    utils_ipaddress_to_string(address.address_len, address.remote, address.scope_id,
+                              ip_address, (int) sizeof(ip_address));
+    logger_log(httpd->logger, LOGGER_INFO, "VOX1: socket %d is remote %s port %u",
+               pending->socket_fd, ip_address, address.remote_port);
+    if (httpd_add_connection(httpd, pending->socket_fd, address.local, address.address_len,
+                             address.remote, address.address_len, address.scope_id) == -1) {
+        vox_pending_close(httpd, pending, "could not initialise the connection");
+        return;
+    }
+    pending->socket_fd = -1;    /* now owned by the connection */
+}
+
 static int
 httpd_accept_connection(httpd_t *httpd, int server_fd, int is_ipv6)
 {
@@ -302,6 +426,12 @@ httpd_accept_connection(httpd_t *httpd, int server_fd, int is_ipv6)
         logger_log(httpd->logger, LOGGER_ERR, "httpd: error in accept: %d %s",
                    sock_err, SOCKET_ERROR_STRING(sock_err));
         return -1;
+    }
+
+    if (httpd->vox_worker) {
+        /* the connection starts when its VOX1 line is in (vox_pending_read) */
+        vox_pending_add(httpd, fd);
+        return 1;
     }
 
     local_saddrlen = sizeof(local_saddr);
@@ -388,6 +518,16 @@ httpd_thread(void *arg)
         tv.tv_sec = 1;
         tv.tv_usec = 5000;
 
+        /* -vox-worker: drop connections whose address line is late */
+        uint64_t now_ms = httpd->vox_worker ? vox_now_ms() : 0;
+        for (int i = 0; i < VOX_MAX_PENDING; i++) {
+            vox_pending_t *pending = &httpd->vox_pending[i];
+            pending->selected = 0;
+            if (pending->socket_fd != -1 && now_ms >= pending->deadline_ms) {
+                vox_pending_close(httpd, pending, "no address line within 2 seconds");
+            }
+        }
+
         /* Get the correct nfds value and set rfds */
         FD_ZERO(&rfds);
         if (httpd->open_connections < httpd->max_connections) {
@@ -426,6 +566,20 @@ httpd_thread(void *arg)
             if (nfds <= socket_fd) {
                 nfds = socket_fd + 1;
             }
+        }
+
+        for (int i = 0; i < VOX_MAX_PENDING; i++) {
+            vox_pending_t *pending = &httpd->vox_pending[i];
+            if (pending->socket_fd == -1) {
+                continue;
+            }
+            FD_SET(pending->socket_fd, &rfds);
+            if (nfds <= pending->socket_fd) {
+                nfds = pending->socket_fd + 1;
+            }
+            pending->selected = 1;
+            tv.tv_sec = 0;          /* wake in time for the deadline */
+            tv.tv_usec = 100000;
         }
 
         nfds_set = select(nfds, &rfds, NULL, NULL, &tv);
@@ -625,6 +779,17 @@ httpd_thread(void *arg)
                 logger_log(httpd->logger, LOGGER_DEBUG, "Request not complete, waiting for more data...");
             }
         }
+
+        /* -vox-worker: after the loop above, so that a connection which starts here
+         * is first read after the next select() says it has bytes. An entry added
+         * since this select() is not marked selected, even if it reuses a socket
+         * number that was in the set. */
+        for (int i = 0; i < VOX_MAX_PENDING; i++) {
+            vox_pending_t *pending = &httpd->vox_pending[i];
+            if (pending->socket_fd != -1 && pending->selected && FD_ISSET(pending->socket_fd, &rfds)) {
+                vox_pending_read(httpd, pending);
+            }
+        }
     }
 
     /* Remove all connections that are still connected */
@@ -636,6 +801,12 @@ httpd_thread(void *arg)
         }
         logger_log(httpd->logger, LOGGER_INFO, "Removing connection for socket %d", connection->socket_fd);
         httpd_remove_connection(httpd, connection, 0);
+    }
+
+    for (int i = 0; i < VOX_MAX_PENDING; i++) {
+        if (httpd->vox_pending[i].socket_fd != -1) {
+            vox_pending_close(httpd, &httpd->vox_pending[i], NULL);
+        }
     }
 
     /* Close server sockets since they are not used any more */
@@ -660,6 +831,13 @@ httpd_thread(void *arg)
     return 0;
 }
 
+void
+httpd_set_vox_worker(httpd_t *httpd)
+{
+    assert(httpd);
+    httpd->vox_worker = 1;
+}
+
 int
 httpd_start(httpd_t *httpd, unsigned short *port)
 {
@@ -675,17 +853,25 @@ httpd_start(httpd_t *httpd, unsigned short *port)
         return 0;
     }
 
-    httpd->server_fd4 = netutils_init_socket(port, 0, 0);
+    if (httpd->vox_worker) {
+        httpd->server_fd4 = netutils_init_loopback_socket(port);
+    } else {
+        httpd->server_fd4 = netutils_init_socket(port, 0, 0);
+    }
     if (httpd->server_fd4 == -1) {
         logger_log(httpd->logger, LOGGER_ERR, "Error initialising socket %d", SOCKET_GET_ERROR());
         MUTEX_UNLOCK(httpd->run_mutex);
         return -1;
     }
-    httpd->server_fd6 = netutils_init_socket(port, 1, 0);
+    if (httpd->vox_worker) {
+        httpd->server_fd6 = -1;     /* the door dials 127.0.0.1 */
+    } else {
+        httpd->server_fd6 = netutils_init_socket(port, 1, 0);
         if (httpd->server_fd6 == -1) {
             logger_log(httpd->logger, LOGGER_WARNING, "Error initialising IPv6 socket %d", SOCKET_GET_ERROR());
             logger_log(httpd->logger, LOGGER_WARNING, "Continuing without IPv6 support");
         }
+    }
 
     if (httpd->server_fd4 != -1 && listen(httpd->server_fd4, backlog) == -1) {
         logger_log(httpd->logger, LOGGER_ERR, "Error listening to IPv4 socket");

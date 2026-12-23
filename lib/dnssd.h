@@ -65,6 +65,11 @@ DNSSD_API dnssd_t *dnssd_init(const char *name, int name_len, const char *hw_add
 DNSSD_API int dnssd_register_raop(dnssd_t *dnssd, unsigned short port);
 DNSSD_API int dnssd_register_airplay(dnssd_t *dnssd, unsigned short port);
 
+/* Builds both TXT records, which "GET /info" returns, without registering anything
+ * and without opening a socket (vox-uxplay "-vox-worker"). Call after dnssd_set_pk().
+ * Returns 0 on success. */
+DNSSD_API int dnssd_prepare_txt(dnssd_t *dnssd);
+
 DNSSD_API void dnssd_unregister_raop(dnssd_t *dnssd);
 DNSSD_API void dnssd_unregister_airplay(dnssd_t *dnssd);
 

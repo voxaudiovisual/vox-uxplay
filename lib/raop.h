@@ -147,6 +147,9 @@ RAOP_API void raop_set_udp_ports(raop_t *raop, unsigned short port[3]);
 RAOP_API void raop_set_tcp_ports(raop_t *raop, unsigned short port[2]);
 RAOP_API unsigned short raop_get_port(raop_t *raop);
 RAOP_API void *raop_get_callback_cls(raop_t *raop);
+/* "-vox-worker" (vox-uxplay): see httpd_set_vox_worker(). Call after raop_init2()
+ * and before raop_start_httpd(). */
+RAOP_API void raop_set_vox_worker(raop_t *raop);
 RAOP_API int raop_start_httpd(raop_t *raop, unsigned short *port);
 RAOP_API int raop_is_running(raop_t *raop);
 RAOP_API void raop_stop_httpd(raop_t *raop);

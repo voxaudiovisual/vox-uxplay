@@ -258,52 +258,17 @@ dnssd_private_destroy(void *dnssd_private)
 #endif
     free(dnssd);
 }
-int
-dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
+
+/* The TXT records are built apart from the registration, so that "-vox-worker"
+ * can have them without registering (vox-uxplay, 2026-12-23). */
+static void
+build_raop_txt(dnssd_t *dnssd_public)
 {
-    char servname[MAX_SERVNAME];
-
-    char features[22] = {0};
-
-    assert(dnssd_public);
-    assert(dnssd_public->dnssd_private);
     dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;
-    DNSServiceFlags flags = 0;
-    uint32_t interface_index = 0;
-
-    if (dnssd->raop_service) {
-        dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
-        dnssd->raop_service = NULL;
-        dnssd->TXTRecordDeallocate(&dnssd->raop_record);
-    }
-    
-#if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
-    /* p2p support (macOS only) 
-     * Keep the normal registrations and opt into both Apple P2P families.
-     * Using awdl0 directly can miss other active peer interfaces. */
-    if (dnssd_public->peer_to_peer) {
-        flags = kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL;
-        interface_index = kDNSServiceInterfaceIndexAny;
-    }
-#endif
+    char features[22] = {0};
 
     snprintf(features, sizeof(features), "0x%X,0x%X", dnssd_public->features1, dnssd_public->features2);
 
-    /* Convert hardware address to string */
-    if (utils_hwaddr_raop(servname, sizeof(servname), dnssd_public->hw_addr, dnssd_public->hw_addr_len) < 0) {
-        /* FIXME: handle better */
-        return -1;
-    }
-
-    /* Check that we have bytes for 'hw@name' format */
-    if (sizeof(servname) < strlen(servname) + 1 + dnssd_public->name_len + 1) {
-        /* FIXME: handle better */
-        return -2;
-    }
-
-    strncat(servname, "@", sizeof(servname)-strlen(servname)-1);
-    strncat(servname, dnssd_public->name, sizeof(servname)-strlen(servname)-1);
-    
     dnssd->TXTRecordCreate(&dnssd->raop_record, 0, NULL);
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "ch", strlen(RAOP_CH), RAOP_CH);
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "cn", strlen(RAOP_CN), RAOP_CN);
@@ -339,6 +304,100 @@ dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "vs", strlen(RAOP_VS), RAOP_VS);
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "vn", strlen(RAOP_VN), RAOP_VN);
     dnssd->TXTRecordSetValue(&dnssd->raop_record, "pk", strlen(dnssd_public->pk), dnssd_public->pk);
+}
+
+static void
+build_airplay_txt(dnssd_t *dnssd_public, const char *device_id)
+{
+    dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;
+    char features[22] = {0};
+
+    snprintf(features, sizeof(features), "0x%X,0x%X", dnssd_public->features1, dnssd_public->features2);
+
+    dnssd->TXTRecordCreate(&dnssd->airplay_record, 0, NULL);
+    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "deviceid", strlen(device_id), device_id);
+    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "features", strlen(features), features);
+    // flags is a string representing a 20-bit flag (up to 3 hex digits)
+    switch (dnssd_public->pin_pw) {
+    case 1:   // display onscreen pin
+        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pw", strlen("true"), "true");
+        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "flags", 3, "0x4");
+        break;  
+    case 2:  // require password
+    case 3:
+        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pw", strlen("true"), "true");
+        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "flags", 3, "0x4");
+        break;
+    default:
+        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pw", strlen("false"), "false");
+        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "flags", 3, "0x4");
+        break;
+    }
+    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "model", strlen(GLOBAL_MODEL), GLOBAL_MODEL);
+    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pk", strlen(dnssd_public->pk), dnssd_public->pk);
+    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pi", strlen(AIRPLAY_PI), AIRPLAY_PI);
+    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "srcvers", strlen(AIRPLAY_SRCVERS), AIRPLAY_SRCVERS);
+    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "vv", strlen(AIRPLAY_VV), AIRPLAY_VV);
+}
+
+int
+dnssd_prepare_txt(dnssd_t *dnssd_public)
+{
+    char device_id[3 * MAX_HWADDR_LEN];
+
+    assert(dnssd_public);
+    assert(dnssd_public->dnssd_private);
+    if (utils_hwaddr_airplay(device_id, sizeof(device_id), dnssd_public->hw_addr, dnssd_public->hw_addr_len) < 0) {
+        return -1;
+    }
+    build_raop_txt(dnssd_public);
+    build_airplay_txt(dnssd_public, device_id);
+    return 0;
+}
+
+int
+dnssd_register_raop(dnssd_t *dnssd_public, unsigned short port)
+{
+    char servname[MAX_SERVNAME];
+
+    assert(dnssd_public);
+    assert(dnssd_public->dnssd_private);
+    dnssd_private_t *dnssd = (dnssd_private_t *) dnssd_public->dnssd_private;
+    DNSServiceFlags flags = 0;
+    uint32_t interface_index = 0;
+
+    if (dnssd->raop_service) {
+        dnssd->DNSServiceRefDeallocate(dnssd->raop_service);
+        dnssd->raop_service = NULL;
+        dnssd->TXTRecordDeallocate(&dnssd->raop_record);
+    }
+    
+#if defined(__APPLE__) && defined(UXPLAY_HAVE_APPLE_P2P)
+    /* p2p support (macOS only) 
+     * Keep the normal registrations and opt into both Apple P2P families.
+     * Using awdl0 directly can miss other active peer interfaces. */
+    if (dnssd_public->peer_to_peer) {
+        flags = kDNSServiceFlagsIncludeP2P | kDNSServiceFlagsIncludeAWDL;
+        interface_index = kDNSServiceInterfaceIndexAny;
+    }
+#endif
+
+    /* Convert hardware address to string */
+    if (utils_hwaddr_raop(servname, sizeof(servname), dnssd_public->hw_addr, dnssd_public->hw_addr_len) < 0) {
+        /* FIXME: handle better */
+        return -1;
+    }
+
+    /* Check that we have bytes for 'hw@name' format */
+    if (sizeof(servname) < strlen(servname) + 1 + dnssd_public->name_len + 1) {
+        /* FIXME: handle better */
+        return -2;
+    }
+
+    strncat(servname, "@", sizeof(servname)-strlen(servname)-1);
+    strncat(servname, dnssd_public->name, sizeof(servname)-strlen(servname)-1);
+    
+    build_raop_txt(dnssd_public);
 
     /* Register the service */
     DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->raop_service, flags, interface_index,
@@ -362,7 +421,6 @@ int
 dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
 {
     char device_id[3 * MAX_HWADDR_LEN];
-    char features[22] = {0};
 
     assert(dnssd_public);
     assert(dnssd_public->dnssd_private);
@@ -385,8 +443,6 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
         interface_index = kDNSServiceInterfaceIndexAny;
     }
 #endif
-    
-    snprintf(features, sizeof(features), "0x%X,0x%X", dnssd_public->features1, dnssd_public->features2);
 
     /* Convert hardware address to string */
     if (utils_hwaddr_airplay(device_id, sizeof(device_id), dnssd_public->hw_addr, dnssd_public->hw_addr_len) < 0) {
@@ -394,30 +450,7 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
         return -1;
     }
 
-    // flags is a string representing a 20-bit flag (up to 3 hex digits)
-    dnssd->TXTRecordCreate(&dnssd->airplay_record, 0, NULL);
-    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "deviceid", strlen(device_id), device_id);
-    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "features", strlen(features), features);
-    switch (dnssd_public->pin_pw) {
-    case 1:   // display onscreen pin
-        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pw", strlen("true"), "true");
-        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "flags", 3, "0x4");
-        break;  
-    case 2:  // require password
-    case 3:
-        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pw", strlen("true"), "true");
-        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "flags", 3, "0x4");
-        break;
-    default:
-        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pw", strlen("false"), "false");
-        dnssd->TXTRecordSetValue(&dnssd->airplay_record, "flags", 3, "0x4");
-        break;
-    }
-    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "model", strlen(GLOBAL_MODEL), GLOBAL_MODEL);
-    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pk", strlen(dnssd_public->pk), dnssd_public->pk);
-    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "pi", strlen(AIRPLAY_PI), AIRPLAY_PI);
-    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "srcvers", strlen(AIRPLAY_SRCVERS), AIRPLAY_SRCVERS);
-    dnssd->TXTRecordSetValue(&dnssd->airplay_record, "vv", strlen(AIRPLAY_VV), AIRPLAY_VV);
+    build_airplay_txt(dnssd_public, device_id);
 
     /* Register the service */
     DNSServiceErrorType retval = dnssd->DNSServiceRegister(&dnssd->airplay_service, flags, interface_index,
