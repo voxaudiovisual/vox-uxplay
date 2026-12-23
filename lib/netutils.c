@@ -206,6 +206,46 @@ netutils_init_socket(unsigned short *port, int use_ipv6, int use_udp)
     return -1;
 }
 
+/* A TCP listening socket on 127.0.0.1 only, for "-vox-worker" (vox-uxplay,
+ * 2026-12-23). On Windows SO_REUSEADDR would let a second process bind the same
+ * port, so it is not set there. */
+int
+netutils_init_loopback_socket(unsigned short *port)
+{
+    struct sockaddr_in sin;
+    socklen_t socklen = sizeof(sin);
+    int err;
+
+    assert(port);
+
+    int server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (server_fd == -1) {
+        return -1;
+    }
+#ifndef _WIN32
+    int reuseaddr = 1;
+    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &reuseaddr, sizeof(reuseaddr)) == -1) {
+        goto cleanup;
+    }
+#endif
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = htons(*port);
+    if (bind(server_fd, (struct sockaddr *) &sin, socklen) == -1 ||
+        getsockname(server_fd, (struct sockaddr *) &sin, &socklen) == -1) {
+        goto cleanup;
+    }
+    *port = ntohs(sin.sin_port);
+    return server_fd;
+
+    cleanup:
+    err = SOCKET_GET_ERROR();
+    CLOSESOCKET(server_fd);
+    SOCKET_SET_ERROR(err);
+    return -1;
+}
+
 // Src is the ip address
 int
 netutils_parse_address(int family, const char *src, void *dst, int dstlen)

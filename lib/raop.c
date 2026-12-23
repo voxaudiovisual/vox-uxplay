@@ -841,6 +841,12 @@ raop_set_lang(raop_t *raop, const char *lang, const char *lang_subtitles, const 
     raop->lang_system = lang_system;
 }
 
+void
+raop_set_vox_worker(raop_t *raop) {
+    assert(raop);
+    httpd_set_vox_worker(raop->httpd);
+}
+
 int
 raop_start_httpd(raop_t *raop, unsigned short *port) {
     assert(raop);
