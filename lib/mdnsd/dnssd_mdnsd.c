@@ -365,6 +365,12 @@ dnssd_register_airplay(dnssd_t *dnssd_public, unsigned short port)
     return ret;
 }
 
+int
+dnssd_prepare_txt(dnssd_t *dnssd_public)
+{
+    return (dnssd_build_raop_txt(dnssd_public) || dnssd_build_airplay_txt(dnssd_public)) ? -1 : 0;
+}
+
 const char *
 dnssd_get_raop_txt(dnssd_t *dnssd_public, int *length)
 {
