@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 
+sys.dont_write_bytecode = True      # leave no __pycache__ beside the build scripts
 spec = importlib.util.spec_from_file_location(
     'mdns_check', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mdns-check.py'))
 mdns = importlib.util.module_from_spec(spec)
