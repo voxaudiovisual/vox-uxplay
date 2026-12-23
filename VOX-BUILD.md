@@ -210,7 +210,9 @@ packages CI uses.
   workers serve two phones and a second address on one gets 409; a stalled connection delays no
   other and closes after 2 s; closing stdin and writing `quit` each send the goodbye; and each
   process holds only the sockets described above. No iPhone is involved, and it does not test
-  pairing, `SETUP` or streaming. The log is `ci-door-test.txt` in the zip.
+  pairing, `SETUP` or streaming. It also prints the private memory, working set and processor time of
+  the announcer and the two workers over 30 idle seconds, with no limit: the runner has no real
+  graphics card. The log is `ci-door-test.txt` in the zip.
 - **Service discovery (internal builds).** With uxplay running, `vox/mdns-check.py` asks for it on
   the runner's own adapter and fails the build unless:
   - a multicast browse from port 5353 gets a multicast answer: the PTR, with SRV, TXT and the A

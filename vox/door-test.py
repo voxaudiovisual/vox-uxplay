@@ -246,6 +246,45 @@ def check_sockets(a, workers):
         check(not any(u.endswith(':5353') for u in udp), f'{w.label} holds no mDNS socket (UDP {udp})')
 
 
+# --- what idle processes cost (information only) ---
+
+def usage(processes_):
+    """{pid: (private bytes, working set bytes, processor seconds)} from Get-Process."""
+    ids = ','.join(str(p.p.pid) for p in processes_)
+    command = (f'Get-Process -Id {ids} | ForEach-Object {{ "{{0}} {{1}} {{2}} {{3}}" -f $_.Id, '
+               '$_.PrivateMemorySize64, $_.WorkingSet64, [long]$_.TotalProcessorTime.TotalMilliseconds }')
+    out = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', command],
+                         capture_output=True, text=True, timeout=60, check=True).stdout
+    values = {}
+    for line in out.split('\n'):
+        f = line.split()
+        if len(f) == 4:
+            values[int(f[0])] = (int(f[1]), int(f[2]), int(f[3]) / 1000)
+    return values
+
+
+def report_idle_cost(processes_, seconds=30):
+    """No limit and no pass or fail: the numbers are only printed."""
+    if not WINDOWS:
+        print('  (idle cost: Windows only)')
+        return
+    print(f'== idle cost over {seconds} s, no phone connected. Information only, from a runner '
+          'without a real graphics card')
+    try:
+        before = usage(processes_)
+        started = time.time()
+        time.sleep(seconds)
+        after = usage(processes_)
+        took = time.time() - started
+        for p in processes_:
+            private, working, processor = after[p.p.pid]
+            print(f'  IDLE {p.label}: private {private / 1048576:.1f} MiB, working set '
+                  f'{working / 1048576:.1f} MiB, processor {processor - before[p.p.pid][2]:.3f} s '
+                  f'in {took:.0f} s')
+    except Exception as error:
+        print(f'  idle cost not measured: {error!r}')
+
+
 def txt_from_info(w, records, what):
     for short, qualifier in (('_airplay', 'txtAirPlay'), ('_raop', 'txtRAOP')):
         r = ask(w, address_line(), 7, qualifier)
@@ -362,6 +401,7 @@ def run(exe):
     w1, w2 = worker(exe, WORKER_BASES[0]), worker(exe, WORKER_BASES[1])
     records = check_advertised(sock, 'three processes running')
     check_sockets(a, (w1, w2))
+    report_idle_cost((a, w1, w2))
     txt_from_info(w1, records, 'worker 1')
     txt_from_info(w2, records, 'worker 2')
     test_worker_protocol(w1, w2)
