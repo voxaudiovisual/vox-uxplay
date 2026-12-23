@@ -3,8 +3,8 @@
 This fork (`voxaudiovisual/vox-uxplay`, public, GPLv3) builds `uxplay.exe` for Vox Cast, the
 casting app on Vox Satellite boxes. Vox Cast is a separate program. It starts `uxplay.exe` as a
 child process and reads its console output. Upstream is [FDH2/UxPlay](https://github.com/FDH2/UxPlay).
-This fork adds the build files listed below and one source change, in UxPlay's own mDNS responder
-(see "Source changes").
+This fork adds the build files listed below and two source changes: in UxPlay's own mDNS responder,
+and the two front door modes (see "Front door modes" and "Source changes").
 
 | File | Purpose |
 |---|---|
@@ -15,6 +15,8 @@ This fork adds the build files listed below and one source change, in UxPlay's o
 | `vox/msys2-lib.sh` | Shared helpers: package base and version, and source archive download and license extraction. |
 | `vox/dnssd.def` | Import definitions for Apple Bonjour's `dnssd.dll` (Bonjour builds only). |
 | `vox/mdns-check.py` | Asks a running uxplay for its services the way iOS does and checks the answers (internal builds). |
+| `vox/door-test.py` | Runs an announcer and two workers and plays the door and the phones (internal builds). |
+| `vox/test/vox1_test.c` | Unit test for the VOX1 address line (`lib/vox1.c`). |
 | `VOX-BUILD.md` | This file. |
 
 ## Builds
@@ -42,6 +44,84 @@ UxPlay 1.73 needs `dns_sd.h` and `dnssd.lib`. CI takes `dns_sd.h` from Apple's o
 commit and SHA-256 are pinned in the workflow). It then makes the import library with
 `dlltool -d vox/dnssd.def`. At runtime, `uxplay.exe` loads `dnssd.dll`, which only the Apple
 Bonjour service installs. Vox does not ship that DLL. A 1.74 build needs neither.
+
+## Front door modes (test build)
+
+A front door lets several phones cast at once while each phone's AirPlay list shows one entry. The
+door is a separate program (Vox Cast). It owns the public TCP port and runs one uxplay process per
+phone. These modes are for a test build: no release and no install.
+
+### `-vox-announce <port>`: the announcer
+
+One process that registers the `_airplay._tcp` and `_raop._tcp` services with the door's port
+(1024 to 65535). It opens no RTSP server, no stream port, no GStreamer pipeline and no window.
+
+Give it the same `-n`, `-nh`, `-m`, `-key`, `-pin` or `-pw` and feature options as the workers, so
+that its TXT records are the ones a worker sends in `GET /info`. With `-key` and no key file yet,
+start the announcer (or one worker) first and let it write the file before you start the others.
+Processes that start together can each write a different key.
+
+It stops, and sends the mDNS goodbye, on:
+
+- SIGINT or SIGTERM, or a console control event on Windows;
+- the line `quit` on stdin;
+- the end of stdin.
+
+On Windows a parent that ends the process with `TerminateProcess` (Node's `child.kill()`) gets no
+goodbye. Give the announcer a stdin pipe, then close it or write `quit`. A stdin that is already at
+its end (`NUL`, `/dev/null`) stops the announcer at once.
+
+### `-vox-worker`: a worker
+
+A normal uxplay that serves one phone, with these differences:
+
+- it registers nothing in DNS-SD and opens no mDNS socket. `GET /info` still returns the TXT records;
+- its control (RTSP) listener binds `127.0.0.1` only. If it cannot, the process exits with 1;
+- the stream, timing and audio control ports stay on all interfaces, because the phone sends to them
+  directly after `SETUP`;
+- every connection to the control port starts with one address line, which the door writes before
+  any byte from the phone:
+
+  ```
+  VOX1 <4|6> <remoteAddr> <remotePort> <localAddr> <localPort> <scopeId>\r\n
+  ```
+
+  ASCII, at most 160 bytes with the CR LF, single spaces, numeric addresses with no brackets and no
+  zone suffix. `scopeId` is the interface index of an IPv6 link-local remote address, else 0. An
+  IPv4-mapped address goes as family 4. The worker uses these addresses, not the socket's, so NTP
+  requests, the choice of IPv4 or IPv6 data sockets and the log see the phone. A missing, malformed
+  or oversized line, or one not complete within 2 s, closes that connection and logs one warning.
+  Other connections don't wait for it. The worker holds at most 12 connections that have not sent
+  their line, and closes the oldest to take another.
+
+The line is honored only with `-vox-worker`. Without it, uxplay treats connections as before. The
+worker trusts the line, so any local process that can reach `127.0.0.1` can name any address.
+
+The modes don't go together, and neither goes with `-ble` or `-hls`. HLS playback fetches from the
+control port itself, with no address line. A worker doesn't stop when its stdin closes.
+
+### Ports
+
+`-p <n>` gives these ports (`uxplay.cpp`, `parse_arguments` and `start_raop_server`):
+
+| Port | Use | Binds |
+|---|---|---|
+| TCP `n+1` | control (RTSP and HTTP). **The door dials this one.** | `127.0.0.1` for a worker |
+| TCP `n` | mirror video data | all interfaces |
+| UDP `n` | NTP timing | all interfaces |
+| UDP `n+1` | audio control | all interfaces |
+| UDP `n+2` | audio data | all interfaces |
+
+TCP `n+2` is reserved by the option and not opened. With `-p 7200` and `-p 7300`, the door on TCP
+7000 and the responder on UDP 5353, nothing collides: worker 1 has TCP 7200 and 7201 and UDP 7200
+to 7202, worker 2 has TCP 7300 and 7301 and UDP 7300 to 7302. A worker prints
+`VOX worker: control listener on 127.0.0.1:<port>` on stdout.
+
+### Where the idea came from
+
+The one-door idea is described publicly by the GitHub project `hogan-hong/uxplay-multi-screen`,
+which has no top-level license. We read its README only, and took no code from it. AirServer
+(support article 43000512437) behaves the same way for the person casting.
 
 ## Build by hand (MSYS2 UCRT64)
 
@@ -120,6 +200,17 @@ packages CI uses.
   the interface's own bound socket, the send counters and `mdnsd: stats` line, the records each
   question gets on each family (both address records and the NSECs), the NSEC encoding, and a full
   SRV and TXT reply through the query handler.
+- **The VOX1 line.** `vox/test/vox1_test.c` checks IPv4, IPv6 and link-local lines, a line split
+  across reads, a request behind the line, malformed lines and the 160-byte limit. It also builds
+  with plain `cc`: `cc -Wall -Wextra -I lib vox/test/vox1_test.c lib/vox1.c -o vox1_test`.
+- **Front door modes (internal builds).** `vox/door-test.py` runs an announcer and two workers, open
+  and again with `-pin -key`, and fails the build unless: one `_airplay` and one `_raop` instance are
+  advertised, with port 7000; the TXT records from a worker's `GET /info` equal the announced ones;
+  a worker answers behind the line and closes without it; the log shows the line's addresses; two
+  workers serve two phones and a second address on one gets 409; a stalled connection delays no
+  other and closes after 2 s; closing stdin and writing `quit` each send the goodbye; and each
+  process holds only the sockets described above. No iPhone is involved, and it does not test
+  pairing, `SETUP` or streaming. The log is `ci-door-test.txt` in the zip.
 - **Service discovery (internal builds).** With uxplay running, `vox/mdns-check.py` asks for it on
   the runner's own adapter and fails the build unless:
   - a multicast browse from port 5353 gets a multicast answer: the PTR, with SRV, TXT and the A
@@ -150,6 +241,7 @@ vox-uxplay-<name>-win-x64/
   ci-startup-d3d11.txt        uxplay's console output from the 8 s path D start in CI (1.74 builds only)
   ci-startup-vrtp.txt         the same for the path C (-vrtp) start
   ci-mdns-check.txt           vox/mdns-check.py's answers and uxplay's output (internal builds only)
+  ci-door-test.txt            vox/door-test.py's checks and uxplay's output (internal builds only)
 ```
 
 GStreamer finds its plugins and scanner relative to `bin/libgstreamer-1.0-0.dll`, so keep the
@@ -284,13 +376,22 @@ only if Dnscache ever listed an address the responder does not (for example a gl
 the responder lists only the IPv4 address and the link-local IPv6 address of the interface). Its
 answers never carry an NSEC, so the responder's host NSEC is the only one on the wire.
 
+**2026-12-23, front door modes (test build).**
+
+- `uxplay.cpp`: `-vox-announce <port>` and `-vox-worker`.
+- `lib/vox1.c`, `lib/vox1.h` (new): the VOX1 address line.
+- `lib/httpd.c`, `lib/netutils.c`, `lib/raop.c`: the loopback listener, and the line read in the
+  select loop before `conn_init`.
+- `lib/dnssd.h`, `lib/mdnsd/dnssd_mdnsd.c`, `lib/dns_sd/dns_sd.c`: `dnssd_prepare_txt()` builds the
+  TXT records without registering them.
+
 ## GPL notes
 
 - **UxPlay is GPLv3.** This fork stays public, and every binary we ship names the exact commit it
   was built from (`SOURCE.txt`). The build scripts that make the binary are in this repository.
 - **Process boundary.** Vox Cast is a separate, proprietary program. It starts `uxplay.exe` as its
-  own process and talks to it only through command-line arguments, console output and local UDP
-  (the `-vrtp` video path). It does not link UxPlay or load it into its own process. The FSF
+  own process and talks to it only through command-line arguments, stdin, console output and local
+  sockets (the `-vrtp` UDP video path, and the front door's loopback TCP connections). It does not link UxPlay or load it into its own process. The FSF
   treats programs that communicate this way as separate works, and shipping them in one zip as an
   "aggregate" (GPLv3 section 5). Keep it that way: no UxPlay code in Vox Cast, no Vox Cast code
   in UxPlay, and no shared library between them.
