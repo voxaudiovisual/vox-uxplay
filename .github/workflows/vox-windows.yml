@@ -24,7 +24,8 @@ on:
       - '.github/workflows/vox-windows.yml'
       - 'vox/**'
       - 'VOX-BUILD.md'
-      - 'lib/mdnsd/**'
+      - 'lib/**'
+      - 'uxplay.cpp'
   workflow_dispatch:
     inputs:
       ref:
@@ -176,6 +177,14 @@ jobs:
           if [ ! -f lib/mdnsd/test/mdnsd_test.c ]; then echo "no lib/mdnsd/test at this ref"; exit 0; fi
           gcc -Wall -I lib -I lib/mdnsd lib/mdnsd/test/mdnsd_test.c lib/compat.c -o mdnsd_test.exe -lws2_32 -liphlpapi
           ./mdnsd_test.exe
+
+      - name: Unit test for the VOX1 address line (builds that carry it)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [ ! -f vox/test/vox1_test.c ]; then echo "no vox/test/vox1_test.c at this ref"; exit 0; fi
+          gcc -Wall -Wextra -I lib vox/test/vox1_test.c lib/vox1.c -o vox1_test.exe -lws2_32
+          ./vox1_test.exe
 
       - name: Bundle uxplay.exe with its runtime
         env:
