@@ -211,6 +211,10 @@ static std::string track_title;
 static std::string track_album;
 static std::string coverart_artist;
 static std::string ble_filename = "";
+/* vox-uxplay front door (VOX-BUILD.md): -vox-worker serves one phone behind the
+ * door and advertises nothing; -vox-announce <port> only advertises the door. */
+static bool vox_worker = false;
+static unsigned short vox_announce_port = 0;
 static std::string rtp_pipeline = "";
 static std::string audio_rtp_pipeline = "";
 static GMainLoop *gmainloop = NULL;
@@ -816,6 +820,42 @@ static gboolean dnssd_socket_callback(BONJOUR_SOURCE, GIOCondition condition, gp
     }
     return G_SOURCE_CONTINUE;
 }
+
+static void dnssd_watch_add(guint dnssd_watch_id[2]) {
+    const int dnssd_services[2] = { DNSSD_SERVICE_RAOP, DNSSD_SERVICE_AIRPLAY };
+    for (int i = 0; i < 2 && dnssd; i++) {
+        int fd = dnssd_get_service_fd(dnssd, dnssd_services[i]);
+        if (fd >= 0) {
+#ifdef _WIN32
+            /* On Windows, cast the fd to a Winsock SOCKET and create a specialized channel */
+            SOCKET win32_sock = (SOCKET)fd;
+            GIOChannel *channel = g_io_channel_win32_new_socket((gint)win32_sock);
+            if (channel != NULL) {
+                /* Add a cross-platform watch using g_io_add_watch */
+                dnssd_watch_id[i] = g_io_add_watch(channel, 
+                                                   (GIOCondition)(G_IO_IN | G_IO_HUP | G_IO_ERR),
+                                                   dnssd_socket_callback, 
+                                                   GINT_TO_POINTER(dnssd_services[i]));
+                /* The main loop watch now increments the ref count; we can release ours safely */
+                g_io_channel_unref(channel);
+            }
+#else
+            dnssd_watch_id[i] = g_unix_fd_add(fd, (GIOCondition) (G_IO_IN | G_IO_HUP | G_IO_ERR),
+                                              dnssd_socket_callback,
+                                              GINT_TO_POINTER(dnssd_services[i]));
+#endif
+        }
+    }
+}
+
+static void dnssd_watch_remove(guint dnssd_watch_id[2]) {
+    for (int i = 0; i < 2; i++) {
+        /* a watch that removed itself (G_SOURCE_REMOVE) is already gone */
+        if (dnssd_watch_id[i] > 0 && g_main_context_find_source_by_id(NULL, dnssd_watch_id[i])) {
+            g_source_remove(dnssd_watch_id[i]);
+        }
+    }
+}
 #endif
 
 #define MAX_VIDEO_RENDERERS 3
@@ -875,7 +915,6 @@ static void main_loop()  {
 
 #ifdef EXTERNAL_DNS_SD
     guint dnssd_watch_id[2] = { 0 };
-    const int dnssd_services[2] = { DNSSD_SERVICE_RAOP, DNSSD_SERVICE_AIRPLAY };
 #endif
 
 #ifdef _WIN32
@@ -890,29 +929,7 @@ static void main_loop()  {
 #endif
 
 #ifdef EXTERNAL_DNS_SD
-    for (int i = 0; i < 2 && dnssd; i++) {
-        int fd = dnssd_get_service_fd(dnssd, dnssd_services[i]);
-        if (fd >= 0) {
-#ifdef _WIN32
-            /* On Windows, cast the fd to a Winsock SOCKET and create a specialized channel */
-            SOCKET win32_sock = (SOCKET)fd;
-            GIOChannel *channel = g_io_channel_win32_new_socket((gint)win32_sock);
-            if (channel != NULL) {
-                /* Add a cross-platform watch using g_io_add_watch */
-                dnssd_watch_id[i] = g_io_add_watch(channel, 
-                                                   (GIOCondition)(G_IO_IN | G_IO_HUP | G_IO_ERR),
-                                                   dnssd_socket_callback, 
-                                                   GINT_TO_POINTER(dnssd_services[i]));
-                /* The main loop watch now increments the ref count; we can release ours safely */
-                g_io_channel_unref(channel);
-            }
-#else
-            dnssd_watch_id[i] = g_unix_fd_add(fd, (GIOCondition) (G_IO_IN | G_IO_HUP | G_IO_ERR),
-                                              dnssd_socket_callback,
-                                              GINT_TO_POINTER(dnssd_services[i]));
-#endif
-        }
-    }
+    dnssd_watch_add(dnssd_watch_id);
 #endif
 
     g_main_loop_run(loop);
@@ -929,12 +946,7 @@ static void main_loop()  {
 #endif
 
 #ifdef EXTERNAL_DNS_SD
-    for (int i = 0; i < 2; i++) {
-        /* a watch that removed itself (G_SOURCE_REMOVE) is already gone */
-        if (dnssd_watch_id[i] > 0 && g_main_context_find_source_by_id(NULL, dnssd_watch_id[i])) {
-            g_source_remove(dnssd_watch_id[i]);
-        }
-    }
+    dnssd_watch_remove(dnssd_watch_id);
 #endif
     
     for (int i = 0; i < n_video_renderers; i++) {
@@ -1207,6 +1219,11 @@ static void print_info (char *name) {
     printf("          =1,2,..; fn=\"audiodump\"; change with \"-admp [n] filename\".\n");
     printf("          x increases when audio format changes. If n is given, <= n\n");
     printf("          audio packets are dumped. \"aud\"= unknown format.\n");
+    printf("-vox-worker  Serve one client behind a front door: no DNS-SD, the control port\n");
+    printf("          listens on 127.0.0.1 only, and every connection starts with a VOX1\n");
+    printf("          address line. With \"-p n\" the control port is TCP n+1\n");
+    printf("-vox-announce <port>  Only advertise the AirPlay services with that port (no\n");
+    printf("          server, no video, no audio). Stops on \"quit\" or when stdin closes\n");
     printf("-v        Displays version information\n");
     printf("-h        Displays this help\n");
     printf("-rc fn    Read startup options from file \"fn\" instead of ~/.uxplayrc, etc\n");
@@ -2027,6 +2044,17 @@ static void parse_arguments (int argc, char *argv[]) {
                 fprintf(stderr,"option -md must be followed by a filename for metadata text output\n");
                 exit(1);
             }
+        } else if (arg == "-vox-worker") {
+            vox_worker = true;
+        } else if (arg == "-vox-announce") {
+            unsigned short port[1] = {0};
+            if (!option_has_value(i, argc, arg, argv[i+1])) exit(1);
+            if (!get_ports(1, arg, argv[++i], port)) {
+                fprintf(stderr, "invalid \"-vox-announce %s\": a port in %d-%d is required\n",
+                        argv[i], LOWEST_ALLOWED_PORT, HIGHEST_PORT);
+                exit(1);
+            }
+            vox_announce_port = port[0];
         } else if (arg  == "-ble" ) {
             ble_filename.erase();
             if (i < argc - 1 && *argv[i+1] != '-') {
@@ -3300,7 +3328,29 @@ static int start_raop_server (unsigned short display[5], unsigned short tcp[3], 
     raop_set_udp_ports(raop, udp);
 
     raop_port = raop_get_port(raop);
-    raop_start_httpd(raop, &raop_port);
+    if (vox_worker) {
+        /* The door may dial as soon as the port listens, so everything "GET /info"
+         * reads is ready first: the dnssd object and its TXT records, which are
+         * built here and never registered. */
+        if (!dnssd) {
+            return -2;
+        }
+        raop_set_dnssd(raop, dnssd);
+        if (dnssd_prepare_txt(dnssd)) {
+            LOGE("VOX worker: could not build the TXT records");
+            return -4;
+        }
+        raop_set_vox_worker(raop);
+        /* a worker with no listener is of no use to the door: stop */
+        if (raop_start_httpd(raop, &raop_port) <= 0) {
+            LOGE("VOX worker: could not listen on 127.0.0.1:%u", raop_port);
+            return -3;
+        }
+        LOGI("VOX worker: control listener on 127.0.0.1:%u", raop_port);
+        fflush(stdout);
+    } else {
+        raop_start_httpd(raop, &raop_port);
+    }
     raop_set_port(raop, raop_port);
 
     /* use raop_port for airplay_port (instead of tcp[2]) */
@@ -3321,6 +3371,131 @@ static void stop_raop_server () {
         raop = NULL;
     }
     return;
+}
+
+static void resolve_mac_address() {
+    if (!use_random_hw_addr) {
+        if (strlen(mac_address.c_str()) == 0) {
+            mac_address = find_mac();
+            LOGI("using system MAC address %s",mac_address.c_str());	    
+        } else {
+            LOGI("using user-set MAC address %s",mac_address.c_str());
+        }
+    }
+    if (mac_address.empty()) {
+        mac_address = random_mac();
+        LOGI("using randomly-generated MAC address %s",mac_address.c_str());
+    }
+}
+
+/* -vox-announce: the announcer. It registers both DNS-SD services with the door's
+ * port and does nothing else. It stops on SIGTERM/SIGINT (Windows: a console
+ * control event), and also on a "quit" line or the end of stdin, because the
+ * parent's kill on Windows (TerminateProcess) leaves no time for a goodbye. */
+static gboolean vox_quit_loop(gpointer loop) {
+    g_main_loop_quit((GMainLoop *) loop);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer vox_stdin_thread(gpointer loop) {
+    std::string line;
+    char buffer[64];
+    bool quit = false;
+    while (!quit) {
+#ifdef _WIN32
+        /* ReadFile, not stdio: exit() must not wait for a stream lock held here */
+        DWORD length = 0;
+        if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), buffer, sizeof(buffer), &length, NULL) || !length) {
+            break;
+        }
+#else
+        ssize_t length = read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (length < 0 && errno == EINTR) {
+            continue;
+        }
+        if (length <= 0) {
+            break;
+        }
+#endif
+        for (int i = 0; i < (int) length && !quit; i++) {
+            if (buffer[i] == '\n') {
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                quit = (line == "quit");
+                line.clear();
+            } else if (line.size() < 16) {    /* a longer line is not "quit" */
+                line += buffer[i];
+            }
+        }
+    }
+    LOGI("VOX announcer: %s, stopping", quit ? "\"quit\" on stdin" : "stdin closed");
+    g_idle_add(vox_quit_loop, loop);
+    return NULL;
+}
+
+static void vox_announce(const std::string &name) {
+    std::vector<char> hw_addr;
+    raop_callbacks_t raop_cbs;
+
+    resolve_mac_address();
+    parse_hw_addr(mac_address, hw_addr);
+    if (start_dnssd(hw_addr, name)) {
+        exit(1);
+    }
+
+    /* The public key in the TXT records comes from raop_init2(). Neither call opens
+     * a socket or a port; raop_init() wants the two data callbacks to be set. */
+    memset(&raop_cbs, 0, sizeof(raop_cbs));
+    raop_cbs.audio_process = audio_process;
+    raop_cbs.video_process = video_process;
+    raop = raop_init(&raop_cbs);
+    if (raop == NULL) {
+        LOGE("Error initializing raop!");
+        exit(1);
+    }
+    raop_set_log_callback(raop, log_callback, NULL);
+    raop_set_log_level(raop, log_level);
+    if (raop_init2(raop, nohold, mac_address.c_str(), keyfile.c_str())) {
+        LOGE("Error initializing raop (2)!");
+        exit(1);
+    }
+    raop_set_dnssd(raop, dnssd);
+
+    raop_port = airplay_port = vox_announce_port;
+    if (register_dnssd()) {
+        stop_dnssd();
+        exit(1);
+    }
+    LOGI("VOX announcer: advertising \"%s\" on port %u", name.c_str(), vox_announce_port);
+
+    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+#ifdef _WIN32
+    gmainloop = loop;
+#else
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
+    g_unix_signal_add(SIGINT, vox_quit_loop, loop);
+    g_unix_signal_add(SIGTERM, vox_quit_loop, loop);
+    g_unix_signal_add(SIGHUP, vox_quit_loop, loop);
+#endif
+#ifdef EXTERNAL_DNS_SD
+    guint dnssd_watch_id[2] = { 0 };
+    dnssd_watch_add(dnssd_watch_id);
+#endif
+    fflush(stdout);
+    g_thread_unref(g_thread_new("vox-stdin", vox_stdin_thread, loop));
+
+    g_main_loop_run(loop);
+
+#ifdef EXTERNAL_DNS_SD
+    dnssd_watch_remove(dnssd_watch_id);
+#endif
+    stop_dnssd();      /* the goodbye, while the public key is still there */
+    stop_raop_server();
+    LOGI("VOX announcer: stopped");
+    fflush(stdout);
 }
 
 static void read_config_file(const char * filename, const char * uxplay_name) {
@@ -3485,6 +3660,29 @@ int main (int argc, char *argv[]) {
         read_config_file(config_file.c_str(), argv[0]);
     }
     parse_arguments (argc, argv);
+
+    if (vox_worker || vox_announce_port) {
+        const char *other = NULL;
+        if (vox_worker && vox_announce_port) {
+            other = "each other";
+        } else if (!ble_filename.empty()) {
+            other = "-ble";
+        } else if (hls_support) {
+            /* HLS playback fetches from the control port itself, with no VOX1 line */
+            other = "-hls";
+        }
+        if (other) {
+            fprintf(stderr, "options \"-vox-worker\" and \"-vox-announce\" cannot be combined with %s\n", other);
+            exit(1);
+        }
+    }
+    if (vox_announce_port) {
+        /* no renderers, no dump or metadata files */
+        use_audio = use_video = false;
+        dump_audio = dump_video = mux_to_file = false;
+        coverart_filename.clear();
+        metadata_filename.clear();
+    }
 
 #if !defined(__APPLE__) || !defined(UXPLAY_HAVE_APPLE_P2P)
     if (peer_to_peer) {
@@ -3707,6 +3905,12 @@ int main (int argc, char *argv[]) {
         append_hostname(server_name);
     }
 
+    if (vox_announce_port) {
+        render_logger = logger_init();    /* cleanup() destroys it */
+        vox_announce(server_name);
+        cleanup();
+    }
+
     if (!gstreamer_init()) {
         LOGE ("stopping");
         exit (1);
@@ -3743,18 +3947,7 @@ int main (int argc, char *argv[]) {
         LOGI("using network ports UDP %d %d %d TCP %d %d %d", udp[0], udp[1], udp[2], tcp[0], tcp[1], tcp[2]);
     }
 
-    if (!use_random_hw_addr) {
-        if (strlen(mac_address.c_str()) == 0) {
-            mac_address = find_mac();
-            LOGI("using system MAC address %s",mac_address.c_str());	    
-        } else {
-            LOGI("using user-set MAC address %s",mac_address.c_str());
-        }
-    }
-    if (mac_address.empty()) {
-        mac_address = random_mac();
-        LOGI("using randomly-generated MAC address %s",mac_address.c_str());
-    }
+    resolve_mac_address();
     parse_hw_addr(mac_address, server_hw_addr);
 
     if (coverart_filename.length()) {
@@ -3786,6 +3979,9 @@ int main (int argc, char *argv[]) {
     }
     if (start_raop_server(display, tcp, udp, debug_log)) {
         stop_dnssd();
+        if (vox_worker) {
+            exit(1);    /* cleanup() exits with 0 */
+        }
         cleanup();
     }
 
@@ -3807,7 +4003,8 @@ int main (int argc, char *argv[]) {
         LOGI("Bluetooth LE beacon-based service discovery is possible: PID data written to %s", ble_filename.c_str());
     }
     
-    if (register_dnssd()) {
+    /* a -vox-worker registers nothing in DNS-SD */
+    if (!vox_worker && register_dnssd()) {
         stop_raop_server();
         stop_dnssd();
         cleanup();
